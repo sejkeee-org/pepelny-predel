@@ -119,3 +119,60 @@ func TestInputSequence(t *testing.T) {
 		t.Fatal("stale UDP input applied")
 	}
 }
+
+func TestGeneratedManaAndStepRange(t *testing.T) {
+	m := fixture()
+	for _, loot := range m.Loot {
+		if loot.Kind == 1 && (loot.Value < 0 || loot.Value > 3) {
+			t.Fatalf("invalid mana school: %d", loot.Value)
+		}
+	}
+	p := &m.P[0]
+	p.X, p.Z = 0, 0
+	p.Spells[0] = 7
+	p.Mana[3] = 2
+	p.AimX = 80
+	m.cast(0, 0, 1)
+	if p.X != 0 || p.Mana[3] != 2 {
+		t.Fatal("step bypassed range check")
+	}
+	p.AimX = 6
+	m.cast(0, 0, 1)
+	if p.X != 6 || p.Mana[3] != 0 {
+		t.Fatal("valid step rejected")
+	}
+}
+
+func TestIceWallAbsorbsProjectilesAndMarkStaysWithDuo(t *testing.T) {
+	m := fixture()
+	a, b := &m.P[0], &m.P[2]
+	a.X, a.Z, a.Yaw = 0, 0, 0
+	b.X, b.Z = 10, 0
+	m.Walls = []Wall{{X: 5, Z: 0, HP: 120, Until: 7}}
+	m.attack(0, 35, 24, false)
+	if b.HP != 100 || m.Walls[0].HP != 96 {
+		t.Fatalf("wall failed: hp=%f wall=%f", b.HP, m.Walls[0].HP)
+	}
+	m.Walls = nil
+	a.Spells[0] = 6
+	a.Mana[3] = 1
+	m.cast(0, 0, 1)
+	if b.MarkedTeam != 0 || b.MarkedUntil != 4 {
+		t.Fatal("shadow mark missing")
+	}
+	allyView := m.Snapshot(1)
+	enemyView := m.Snapshot(3)
+	if allyView[32+2*12+10] != 1 || enemyView[32+2*12+10] != 0 {
+		t.Fatal("mark leaked to enemy team or hidden from ally")
+	}
+}
+
+func TestHeatZonesExpire(t *testing.T) {
+	m := fixture()
+	m.Zones = []Zone{{X: 0, Z: 0, Start: 0, Until: 1}}
+	m.Ticks = 30
+	m.Step()
+	if len(m.Zones) != 0 {
+		t.Fatal("expired zones still consume simulation time")
+	}
+}

@@ -144,6 +144,8 @@ func (s *Server) auth(ctx context.Context, bearer string) (int64, error) {
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	metrics := dotyes.NewMetrics()
+	mux.Handle("GET /metrics", metrics.Handler())
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
@@ -159,7 +161,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/pepelny-predel/auth/{action}", s.authProxy)
 	mux.HandleFunc("GET /api/v1/pepelny-predel/session", s.status)
 	mux.HandleFunc("DELETE /api/v1/pepelny-predel/session", s.cancel)
-	return dotyes.NewMetrics().Middleware(mux)
+	return metrics.Middleware(mux)
 }
 
 func (s *Server) authProxy(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +220,15 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		write(w, 400, map[string]string{"error": "invalid class"})
 		return
 	}
+	s.mu.Lock()
+	if existing := s.byUser[id]; existing != nil && existing.MatchID != "" && s.matches[existing.MatchID] != nil {
+		existing.LastSeen = time.Now()
+		ticket := existing.Ticket
+		s.mu.Unlock()
+		write(w, 200, map[string]any{"ticket": ticket, "status": "matched"})
+		return
+	}
+	s.mu.Unlock()
 	base, e := s.base(ctx, true)
 	if e != nil {
 		write(w, 503, map[string]string{"error": "matchmaking unavailable"})
@@ -247,6 +258,9 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	sess := s.byUser[id]
 	if sess == nil || sess.SearchID != st.SearchID {
+		if sess != nil {
+			delete(s.sessions, sess.Ticket)
+		}
 		var b [16]byte
 		if _, e = rand.Read(b[:]); e != nil {
 			s.mu.Unlock()
@@ -266,6 +280,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	ticket := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	s.mu.Lock()
 	sess := s.sessions[ticket]
+	if sess != nil && sess.MatchID != "" && s.matches[sess.MatchID] != nil {
+		sess.LastSeen = time.Now()
+		matchID, slot := sess.MatchID, sess.Slot
+		s.mu.Unlock()
+		s.writeMatched(w, matchID, slot)
+		return
+	}
 	s.mu.Unlock()
 	if sess == nil {
 		write(w, 401, map[string]string{"error": "invalid ticket"})
@@ -304,11 +325,18 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	sess.LastSeen = time.Now()
 	slot := sess.Slot
 	s.mu.Unlock()
+	if st.Status == "matched" {
+		s.writeMatched(w, st.MatchID, slot)
+		return
+	}
+	write(w, 200, map[string]any{"status": st.Status})
+}
+func (s *Server) writeMatched(w http.ResponseWriter, matchID string, slot int) {
 	port := s.cfg.PublicUDPPort
 	if port == 0 {
 		port = 8091
 	}
-	write(w, 200, map[string]any{"status": st.Status, "match_id": st.MatchID, "slot": slot, "team": slot / 2, "udp_port": port})
+	write(w, 200, map[string]any{"status": "matched", "match_id": matchID, "slot": slot, "team": slot / 2, "udp_port": port})
 }
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	ticket := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -355,6 +383,10 @@ func (s *Server) RunUDP(ctx context.Context, address string) error {
 		}
 		if e != nil {
 			return e
+		}
+		if n == 8 && bytes.Equal(buf[:8], []byte("PPING001")) {
+			_, _ = conn.WriteToUDP([]byte("PPONG001"), remote)
+			continue
 		}
 		if n < 25 || buf[0] != 1 {
 			continue

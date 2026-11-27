@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/binary"
+	"hash/fnv"
 	"math"
 	"math/rand"
 	"sort"
@@ -37,6 +38,10 @@ type Player struct {
 	Seq                                                                          uint16
 	MoveX, MoveZ                                                                 float64
 	AimX, AimZ                                                                   float64
+	MarkedUntil                                                                  float64
+	MarkedTeam                                                                   int
+	BurnUntil, BurnDPS                                                           float64
+	PyroNext                                                                     [players]float64
 }
 type Loot struct {
 	X, Z        float64
@@ -75,9 +80,16 @@ func NewMatch(id string, ids []int64) *Match {
 			m.Loot = append(m.Loot, Loot{X: p.X + float64(j%2)*3 - 2, Z: p.Z + float64(j/2)*3 - 2, Kind: 0, Value: j % 8}, Loot{X: p.X + float64(j%2)*4 + 2, Z: p.Z + float64(j/2)*4 + 2, Kind: 1, Value: j % 4})
 		}
 	}
-	r := rand.New(rand.NewSource(int64(len(id))))
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	r := rand.New(rand.NewSource(int64(h.Sum64())))
 	for i := 0; i < 160; i++ {
-		m.Loot = append(m.Loot, Loot{X: r.Float64()*440 - 220, Z: r.Float64()*440 - 220, Kind: i % 5, Value: i % 8})
+		kind := i % 5
+		value := i % 8
+		if kind == 1 {
+			value = i % 4
+		}
+		m.Loot = append(m.Loot, Loot{X: r.Float64()*440 - 220, Z: r.Float64()*440 - 220, Kind: kind, Value: value})
 	}
 	return m
 }
@@ -117,6 +129,8 @@ func (m *Match) Step() {
 		speed := 5.5
 		if p.Buttons&1 != 0 && !p.Down {
 			speed = 8
+			p.HealUntil = 0
+			p.PlateUntil = 0
 		}
 		if now < p.SlowUntil {
 			speed *= .75
@@ -141,6 +155,8 @@ func (m *Match) Step() {
 		if p.Buttons&impulse != 0 && now >= p.ImpulseCool {
 			m.attack(i, 18, 10, false)
 			p.ImpulseCool = now + 1.2
+			p.HealUntil = 0
+			p.PlateUntil = 0
 		}
 		if p.Buttons&spellOne != 0 {
 			m.cast(i, 0, now)
@@ -191,13 +207,20 @@ func (m *Match) Step() {
 				m.hurt(i, 10./30, false)
 			}
 		}
+		if now < p.BurnUntil {
+			m.hurt(i, p.BurnDPS/30, false)
+		}
 	}
-	if m.Ticks%30 == 0 {
-		m.resolve()
-	}
+	m.resolve()
 	for i := 0; i < len(m.Walls); i++ {
 		if m.Walls[i].Until <= now || m.Walls[i].HP <= 0 {
 			m.Walls = append(m.Walls[:i], m.Walls[i+1:]...)
+			i--
+		}
+	}
+	for i := 0; i < len(m.Zones); i++ {
+		if m.Zones[i].Until <= now {
+			m.Zones = append(m.Zones[:i], m.Zones[i+1:]...)
 			i--
 		}
 	}
@@ -281,7 +304,7 @@ func (m *Match) resolve() {
 		m.Draw = len(alive) == 0
 	}
 }
-func (m *Match) attack(i int, rangeM, damage float64, slow bool) {
+func (m *Match) attack(i int, rangeM, damage float64, slow bool) int {
 	p := &m.P[i]
 	best := -1
 	bestD := rangeM
@@ -294,10 +317,18 @@ func (m *Match) attack(i int, rangeM, damage float64, slow bool) {
 		vx, vz := q.X-p.X, q.Z-p.Z
 		along := vx*dx + vz*dz
 		perp := math.Abs(vx*dz - vz*dx)
-		if along >= 0 && along < bestD && perp < 1.5 && !m.blocked(p.X, p.Z, q.X, q.Z) {
+		if along >= 0 && along < bestD && perp < 1.5 {
 			best = j
 			bestD = along
 		}
+	}
+	endX, endZ := p.X+dx*rangeM, p.Z+dz*rangeM
+	if best >= 0 {
+		endX, endZ = m.P[best].X, m.P[best].Z
+	}
+	if wall := m.wallAtLine(p.X, p.Z, endX, endZ); wall != nil {
+		wall.HP -= damage
+		return -1
 	}
 	if best >= 0 {
 		m.hurt(best, damage, false)
@@ -305,40 +336,50 @@ func (m *Match) attack(i int, rangeM, damage float64, slow bool) {
 			m.P[best].SlowUntil = float64(m.Ticks)/30 + 1.5
 		}
 	}
+	return best
 }
-func (m *Match) blocked(x, z, tx, tz float64) bool {
-	for _, w := range m.Walls {
+func (m *Match) wallAtLine(x, z, tx, tz float64) *Wall {
+	var hit *Wall
+	closest := math.Inf(1)
+	for i := range m.Walls {
+		w := &m.Walls[i]
 		dx, dz := tx-x, tz-z
 		length2 := dx*dx + dz*dz
 		if length2 == 0 {
 			continue
 		}
 		u := clamp(((w.X-x)*dx+(w.Z-z)*dz)/length2, 0, 1)
-		if math.Hypot(x+u*dx-w.X, z+u*dz-w.Z) < 2 {
-			return true
+		if math.Hypot(x+u*dx-w.X, z+u*dz-w.Z) < 2 && u < closest && w.HP > 0 {
+			hit = w
+			closest = u
 		}
 	}
-	return false
+	return hit
 }
+func (m *Match) blocked(x, z, tx, tz float64) bool { return m.wallAtLine(x, z, tx, tz) != nil }
 func (m *Match) cast(i, slot int, now float64) {
 	p := &m.P[i]
 	sp := p.Spells[slot]
 	if sp < 0 || now < p.Cool[sp] || p.Mana[schools[sp]] < costs[sp] {
 		return
 	}
-	if (sp == 3 || sp == 1) && math.Hypot(p.AimX-p.X, p.AimZ-p.Z) > 20 {
+	if (sp == 3 && math.Hypot(p.AimX-p.X, p.AimZ-p.Z) > 15) || (sp == 1 && math.Hypot(p.AimX-p.X, p.AimZ-p.Z) > 20) {
 		return
 	}
-	if sp == 7 && (math.Abs(p.AimX) > 238 || math.Abs(p.AimZ) > 238 || m.blocked(p.X, p.Z, p.AimX, p.AimZ)) {
+	if sp == 7 && (math.Hypot(p.AimX-p.X, p.AimZ-p.Z) > 7 || math.Abs(p.AimX) > 238 || math.Abs(p.AimZ) > 238 || m.blocked(p.X, p.Z, p.AimX, p.AimZ)) {
 		return
 	}
 	p.Mana[schools[sp]] -= costs[sp]
 	p.Cool[sp] = now + cooldown[sp]
+	p.HealUntil = 0
+	p.PlateUntil = 0
 	switch sp {
 	case 0:
-		m.attack(i, 35, 24, false)
-		if p.Class == 0 {
-			m.attack(i, 35, 6, false)
+		hit := m.attack(i, 35, 24, false)
+		if p.Class == 0 && hit >= 0 && now >= p.PyroNext[hit] {
+			m.P[hit].BurnUntil = now + 2
+			m.P[hit].BurnDPS = 3
+			p.PyroNext[hit] = now + 6
 		}
 	case 1:
 		m.Zones = append(m.Zones, Zone{X: p.AimX, Z: p.AimZ, Start: now + .5, Until: now + 4.5, Team: p.Team})
@@ -355,7 +396,8 @@ func (m *Match) cast(i, slot int, now float64) {
 	case 5:
 		for j := range m.P {
 			q := &m.P[j]
-			if q.Team != p.Team && !q.Dead && math.Hypot(q.X-p.X, q.Z-p.Z) < 8 {
+			dx, dz := q.X-p.X, q.Z-p.Z
+			if q.Team != p.Team && !q.Dead && math.Hypot(dx, dz) < 8 && dx*math.Cos(p.Yaw)+dz*math.Sin(p.Yaw) > math.Hypot(dx, dz)*.5 && !m.blocked(p.X, p.Z, q.X, q.Z) {
 				m.hurt(j, 8, false)
 				q.X += 3 * math.Cos(p.Yaw)
 				q.Z += 3 * math.Sin(p.Yaw)
@@ -363,7 +405,10 @@ func (m *Match) cast(i, slot int, now float64) {
 			}
 		}
 	case 6:
-		m.attack(i, 30, 12, false)
+		if hit := m.attack(i, 30, 12, false); hit >= 0 {
+			m.P[hit].MarkedTeam = p.Team
+			m.P[hit].MarkedUntil = now + 3
+		}
 	case 7:
 		p.X = p.AimX
 		p.Z = p.AimZ
@@ -440,7 +485,7 @@ func (m *Match) interact(i int, now float64) {
 }
 func (m *Match) Snapshot(slot int) []byte {
 	p := &m.P[slot]
-	b := make([]byte, 24+players*12)
+	b := make([]byte, 32+players*12)
 	b[0] = 2
 	binary.LittleEndian.PutUint32(b[1:], m.Ticks)
 	binary.LittleEndian.PutUint16(b[5:], p.Seq)
@@ -455,8 +500,15 @@ func (m *Match) Snapshot(slot int) []byte {
 	b[14] = p.Medkits
 	b[15] = p.Plates
 	copy(b[16:20], p.Mana[:])
+	now := float64(m.Ticks) / 30
+	for slot, sp := range p.Spells {
+		if sp >= 0 {
+			binary.LittleEndian.PutUint16(b[24+slot*2:], uint16(math.Round(math.Max(0, p.Cool[sp]-now)*10)))
+		}
+	}
+	binary.LittleEndian.PutUint16(b[28:], uint16(math.Round(math.Max(0, p.ImpulseCool-now)*10)))
 	for i, q := range m.P {
-		o := 24 + i*12
+		o := 32 + i*12
 		binary.LittleEndian.PutUint16(b[o:], uint16(int16(math.Round(q.X*10))))
 		binary.LittleEndian.PutUint16(b[o+2:], uint16(int16(math.Round(q.Z*10))))
 		binary.LittleEndian.PutUint16(b[o+4:], uint16(math.Round(math.Mod(q.Yaw+2*math.Pi, 2*math.Pi)*65535/(2*math.Pi))))
@@ -469,9 +521,8 @@ func (m *Match) Snapshot(slot int) []byte {
 			b[o+8] = 2
 		}
 		b[o+9] = byte(q.Team)
-		if i == slot {
-			b[o+10] = q.Mana[0]
-			b[o+11] = q.Mana[1]
+		if i != slot && q.MarkedTeam == p.Team && float64(m.Ticks)/30 < q.MarkedUntil {
+			b[o+10] = 1
 		}
 	}
 	var nearby []int
@@ -484,8 +535,8 @@ func (m *Match) Snapshot(slot int) []byte {
 		a, c := m.Loot[nearby[i]], m.Loot[nearby[j]]
 		return math.Hypot(a.X-p.X, a.Z-p.Z) < math.Hypot(c.X-p.X, c.Z-p.Z)
 	})
-	if len(nearby) > 32 {
-		nearby = nearby[:32]
+	if len(nearby) > 16 {
+		nearby = nearby[:16]
 	}
 	b[20] = byte(len(nearby))
 	for _, i := range nearby {
@@ -496,6 +547,28 @@ func (m *Match) Snapshot(slot int) []byte {
 		item[4] = byte(l.Kind)
 		item[5] = byte(l.Value)
 		b = append(b, item[:]...)
+	}
+	for _, wall := range m.Walls {
+		if b[21] >= 8 {
+			break
+		}
+		var item [5]byte
+		binary.LittleEndian.PutUint16(item[0:], uint16(int16(math.Round(wall.X*10))))
+		binary.LittleEndian.PutUint16(item[2:], uint16(int16(math.Round(wall.Z*10))))
+		item[4] = byte(clamp(wall.HP, 0, 120))
+		b = append(b, item[:]...)
+		b[21]++
+	}
+	for _, zone := range m.Zones {
+		if b[22] >= 8 {
+			break
+		}
+		var item [5]byte
+		binary.LittleEndian.PutUint16(item[0:], uint16(int16(math.Round(zone.X*10))))
+		binary.LittleEndian.PutUint16(item[2:], uint16(int16(math.Round(zone.Z*10))))
+		item[4] = byte(zone.Team)
+		b = append(b, item[:]...)
+		b[22]++
 	}
 	return b
 }

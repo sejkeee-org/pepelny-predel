@@ -3,6 +3,7 @@ extends Node3D
 const PLAYERS := 16
 const CLASSES := ["Пиромант", "Криомант", "Громовик", "Заступник"]
 const SPELLS := ["Огненный плевок", "Кольцо жара", "Ледяное копьё", "Ледяная стена", "Громовой клин", "Ветровой толчок", "Теневая метка", "Призрачный шаг"]
+const SCHOOL_COLORS := [Color("e77744"), Color("9edbe8"), Color("efc879"), Color("8d80c7")]
 var server_url := "https://games.sejkeee.tech"
 var access := ""
 var ticket := ""
@@ -24,11 +25,15 @@ var password_field: LineEdit
 var class_field: OptionButton
 var status_label: Label
 var hud: Label
+var crosshair: Label
 var current_hp := 100
 var current_armor := 0
 var current_spells := [0, 0]
+var current_cool := [0.0, 0.0]
 var current_mana := [0, 0, 0, 0]
 var loot_nodes: Array[Node3D] = []
+var wall_nodes: Array[Node3D] = []
+var zone_nodes: Array[Node3D] = []
 var fog_radius := 240.0
 var hud_timer := 0.0
 var active_request := false
@@ -93,7 +98,7 @@ func _build_world() -> void:
 		add_child(character)
 		players.append(character)
 		targets.append(Vector3.ZERO)
-	for i in 32:
+	for i in 16:
 		var loot := Node3D.new()
 		var crystal := _mesh_box(Vector3(0.8, 0.8, 0.8), Color("d8754a"))
 		crystal.position.y = 0.5
@@ -101,6 +106,21 @@ func _build_world() -> void:
 		loot.visible = false
 		add_child(loot)
 		loot_nodes.append(loot)
+	for i in 8:
+		var wall := Node3D.new()
+		var ice := _mesh_box(Vector3(4, 2.8, 0.35), Color("a4d8e8"))
+		ice.position.y = 1.4
+		wall.add_child(ice)
+		wall.visible = false
+		add_child(wall)
+		wall_nodes.append(wall)
+		var zone := Node3D.new()
+		var danger := _mesh_box(Vector3(6, 0.08, 6), Color("e77744"))
+		danger.position.y = 0.06
+		zone.add_child(danger)
+		zone.visible = false
+		add_child(zone)
+		zone_nodes.append(zone)
 	camera = Camera3D.new()
 	camera.current = true
 	camera.fov = 75
@@ -149,6 +169,12 @@ func _build_ui() -> void:
 	hud.offset_left = 20
 	layer.add_child(hud)
 	hud.visible = false
+	crosshair = Label.new()
+	crosshair.text = "+"
+	crosshair.add_theme_font_size_override("font_size", 28)
+	crosshair.set_anchors_preset(Control.PRESET_CENTER)
+	crosshair.visible = false
+	layer.add_child(crosshair)
 
 func _start_login() -> void:
 	if active_request or login_field.text.is_empty() or password_field.text.is_empty():
@@ -210,6 +236,7 @@ func _poll_status() -> void:
 		match_ready = true
 		overlay.visible = false
 		hud.visible = true
+		crosshair.visible = true
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
 		status_label.text = "Ожидание игроков..."
@@ -256,7 +283,7 @@ func _send_input(direction: Vector2) -> void:
 	if Input.is_key_pressed(KEY_1): buttons |= 32
 	if Input.is_key_pressed(KEY_2): buttons |= 64
 	bytes.put_u16(buttons)
-	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * 8
+	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * 6
 	bytes.put_u16(int(round(target.x * 10)) & 65535)
 	bytes.put_u16(int(round(target.z * 10)) & 65535)
 	bytes.put_u8(0)
@@ -287,10 +314,10 @@ func _process(delta: float) -> void:
 		hud_timer = 0
 		var a: String = "—" if current_spells[0] == 0 else SPELLS[current_spells[0] - 1]
 		var b: String = "—" if current_spells[1] == 0 else SPELLS[current_spells[1] - 1]
-		hud.text = "ЗДОРОВЬЕ %d   БРОНЯ %d   ТУМАН %.0f м   МАНА %d/%d/%d/%d\nQ %s    E %s\nWASD движение · мышь камера · ЛКМ импульс · F подобрать/поднять" % [current_hp, current_armor, fog_radius, current_mana[0], current_mana[1], current_mana[2], current_mana[3], a, b]
+		hud.text = "ЗДОРОВЬЕ %d   БРОНЯ %d   ТУМАН %.0f м   МАНА %d/%d/%d/%d\nQ %s (%.1f)    E %s (%.1f)\nWASD движение · мышь камера · ЛКМ импульс · F подобрать/поднять" % [current_hp, current_armor, fog_radius, current_mana[0], current_mana[1], current_mana[2], current_mana[3], a, current_cool[0], b, current_cool[1]]
 
 func _read_snapshot(packet: PackedByteArray) -> void:
-	if packet.size() < 216 or packet[0] != 2:
+	if packet.size() < 224 or packet[0] != 2:
 		return
 	var reader := StreamPeerBuffer.new()
 	reader.big_endian = false
@@ -312,7 +339,13 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	for school in 4:
 		current_mana[school] = reader.get_u8()
 	var loot_count := reader.get_u8()
-	reader.get_data(3)
+	var wall_count := reader.get_u8()
+	var zone_count := reader.get_u8()
+	reader.get_u8()
+	current_cool[0] = float(reader.get_u16()) / 10.0
+	current_cool[1] = float(reader.get_u16()) / 10.0
+	reader.get_u16()
+	reader.get_u16()
 	for i in PLAYERS:
 		var x := float(reader.get_16()) / 10.0
 		var z := float(reader.get_16()) / 10.0
@@ -321,8 +354,8 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var armor := reader.get_u8()
 		var state := reader.get_u8()
 		var team := reader.get_u8()
-		var mana0 := reader.get_u8()
-		var mana1 := reader.get_u8()
+		var marked := reader.get_u8()
+		reader.get_u8()
 		var target := Vector3(x, 0, z)
 		players[i].visible = state != 2
 		if i == local_slot:
@@ -332,6 +365,9 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		else:
 			targets[i] = target
 		players[i].rotation.y = -angle
+		var body := players[i].get_child(0) as MeshInstance3D
+		var material := body.mesh.material as StandardMaterial3D
+		material.albedo_color = Color("f24c61") if marked == 1 else Color.from_hsv(float(team) / 8.0, 0.55, 0.85)
 	for i in loot_nodes.size():
 		loot_nodes[i].visible = i < loot_count
 		if i >= loot_count:
@@ -341,5 +377,24 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var kind := reader.get_u8()
 		var value := reader.get_u8()
 		loot_nodes[i].position = Vector3(x, 0, z)
+		var cube := loot_nodes[i].get_child(0) as MeshInstance3D
+		var cube_material := cube.mesh.material as StandardMaterial3D
+		cube_material.albedo_color = SCHOOL_COLORS[int(value / 2)] if kind == 0 else SCHOOL_COLORS[value] if kind == 1 else Color("aab4b8") if kind == 2 else Color("d17878") if kind == 3 else Color("82a6bf")
+	for i in wall_nodes.size():
+		wall_nodes[i].visible = i < wall_count
+		if i >= wall_count:
+			continue
+		var x := float(reader.get_16()) / 10.0
+		var z := float(reader.get_16()) / 10.0
+		var durability := reader.get_u8()
+		wall_nodes[i].position = Vector3(x, 0, z)
+	for i in zone_nodes.size():
+		zone_nodes[i].visible = i < zone_count
+		if i >= zone_count:
+			continue
+		var x := float(reader.get_16()) / 10.0
+		var z := float(reader.get_16()) / 10.0
+		var team := reader.get_u8()
+		zone_nodes[i].position = Vector3(x, 0, z)
 	if winner > 0 or draw > 0:
 		hud.text = "НИЧЬЯ" if draw > 0 else ("ПОБЕДА" if winner - 1 == local_slot / 2 else "МАТЧ ЗАВЕРШЁН")
