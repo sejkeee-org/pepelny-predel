@@ -36,7 +36,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" client/build/linux/pepelny-predel-linux.zip client/build/windows/pepelny-predel-windows.zip client/build/macos/pepelny-predel.zip --generate-notes
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" client/build/linux/pepelny-predel-linux.zip client/build/windows/pepelny-predel-windows.zip client/build/macos/pepelny-predel.zip --clobber
       - uses: actions/upload-artifact@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
