@@ -19,6 +19,7 @@ var network_tick := 0
 var players: Array[Node3D] = []
 var targets: Array[Vector3] = []
 var camera: Camera3D
+var fog_mesh: ImmediateMesh
 var overlay: PanelContainer
 var login_field: LineEdit
 var password_field: LineEdit
@@ -28,14 +29,24 @@ var hud: Label
 var crosshair: Label
 var current_hp := 100
 var current_armor := 0
+var local_state := 0
+var down_seconds := 0
+var mate_hp := 100
 var current_spells := [0, 0]
 var current_cool := [0.0, 0.0]
 var current_mana := [0, 0, 0, 0]
 var loot_nodes: Array[Node3D] = []
 var wall_nodes: Array[Node3D] = []
 var zone_nodes: Array[Node3D] = []
+var obstacle_points: Array[Vector3] = []
+var ping_node: Node3D
+var selected_school := 0
+var selected_region := 0
+var region_chosen := false
+var landing_seconds := 0
 var fog_radius := 240.0
 var hud_timer := 0.0
+var result_message := ""
 var active_request := false
 
 func _ready() -> void:
@@ -58,6 +69,24 @@ func _mesh_box(size: Vector3, color: Color) -> MeshInstance3D:
 	instance.mesh = mesh
 	return instance
 
+func _update_fog_ring() -> void:
+	if fog_mesh == null:
+		return
+	fog_mesh.clear_surfaces()
+	if fog_radius <= 1.0:
+		return
+	fog_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for index in 64:
+		var a := float(index) * TAU / 64.0
+		var b := float(index + 1) * TAU / 64.0
+		var outer_a := Vector3(cos(a) * fog_radius, 0.08, sin(a) * fog_radius)
+		var inner_a := Vector3(cos(a) * (fog_radius - 1.0), 0.08, sin(a) * (fog_radius - 1.0))
+		var outer_b := Vector3(cos(b) * fog_radius, 0.08, sin(b) * fog_radius)
+		var inner_b := Vector3(cos(b) * (fog_radius - 1.0), 0.08, sin(b) * (fog_radius - 1.0))
+		for vertex in [outer_a, inner_a, outer_b, inner_a, inner_b, outer_b]:
+			fog_mesh.surface_add_vertex(vertex)
+	fog_mesh.surface_end()
+
 func _build_world() -> void:
 	var world := WorldEnvironment.new()
 	world.environment = Environment.new()
@@ -74,6 +103,15 @@ func _build_world() -> void:
 	var floor := _mesh_box(Vector3(480, 1, 480), Color("4a5554"))
 	floor.position.y = -0.6
 	add_child(floor)
+	fog_mesh = ImmediateMesh.new()
+	var fog_material := StandardMaterial3D.new()
+	fog_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	fog_material.albedo_color = Color("e6a27d")
+	var fog_visual := MeshInstance3D.new()
+	fog_visual.mesh = fog_mesh
+	fog_visual.material_override = fog_material
+	add_child(fog_visual)
+	_update_fog_ring()
 	var areas := [Vector3(0, 0, 0), Vector3(0, 0, -145), Vector3(145, 0, 0), Vector3(0, 0, 145)]
 	var colors := [Color("796b61"), Color("4b625a"), Color("77644d"), Color("617076")]
 	for i in 4:
@@ -85,6 +123,7 @@ func _build_world() -> void:
 			var angle := float(n) * TAU / 12.0
 			var pillar := _mesh_box(Vector3(2, 4 + float(n % 3), 2), colors[i].lightened(0.12))
 			pillar.position = center + Vector3(cos(angle) * 32, 2, sin(angle) * 32)
+			obstacle_points.append(Vector3(pillar.position.x, 0, pillar.position.z))
 			add_child(pillar)
 	for i in PLAYERS:
 		var character := Node3D.new()
@@ -121,6 +160,12 @@ func _build_world() -> void:
 		zone.visible = false
 		add_child(zone)
 		zone_nodes.append(zone)
+	ping_node = Node3D.new()
+	var ping_mesh := _mesh_box(Vector3(0.5, 3, 0.5), Color("f6e6a7"))
+	ping_mesh.position.y = 1.5
+	ping_node.add_child(ping_mesh)
+	ping_node.visible = false
+	add_child(ping_node)
 	camera = Camera3D.new()
 	camera.current = true
 	camera.fov = 75
@@ -255,14 +300,35 @@ func _physics_process(delta: float) -> void:
 	var mx := float(Input.is_key_pressed(KEY_D)) - float(Input.is_key_pressed(KEY_A))
 	var mz := float(Input.is_key_pressed(KEY_S)) - float(Input.is_key_pressed(KEY_W))
 	var direction := Vector2(mx, mz).normalized().rotated(yaw + PI / 2.0)
-	var speed := 8.0 if Input.is_key_pressed(KEY_SHIFT) else 5.5
-	players[local_slot].position += Vector3(direction.x, 0, direction.y) * speed * delta
-	players[local_slot].position.x = clamp(players[local_slot].position.x, -238, 238)
-	players[local_slot].position.z = clamp(players[local_slot].position.z, -238, 238)
+	for index in 4:
+		if Input.is_key_pressed(KEY_3 + index):
+			selected_school = index
+	var region_keys := [KEY_7, KEY_8, KEY_9, KEY_0]
+	if landing_seconds > 3:
+		for index in 4:
+			if Input.is_key_pressed(region_keys[index]):
+				selected_region = index
+				region_chosen = true
+	var speed := 0.0 if landing_seconds > 0 or local_state == 2 else 1.2 if local_state == 1 else 8.0 if Input.is_key_pressed(KEY_SHIFT) else 5.5
+	var next_x: float = clampf(players[local_slot].position.x + direction.x * speed * delta, -238.0, 238.0)
+	if not _obstacle_at(Vector3(next_x, 0, players[local_slot].position.z)):
+		players[local_slot].position.x = next_x
+	var next_z: float = clampf(players[local_slot].position.z + direction.y * speed * delta, -238.0, 238.0)
+	if not _obstacle_at(Vector3(players[local_slot].position.x, 0, next_z)):
+		players[local_slot].position.z = next_z
 	send_time += delta
 	if send_time >= 1.0 / 30.0:
 		send_time = 0.0
 		_send_input(direction)
+
+func _obstacle_at(point: Vector3) -> bool:
+	for pillar in obstacle_points:
+		if point.distance_to(pillar) < 2.1:
+			return true
+	for wall in wall_nodes:
+		if wall.visible and point.distance_to(wall.position) < 2.4:
+			return true
+	return false
 
 func _send_input(direction: Vector2) -> void:
 	var bytes := StreamPeerBuffer.new()
@@ -282,8 +348,12 @@ func _send_input(direction: Vector2) -> void:
 	if Input.is_key_pressed(KEY_F): buttons |= 16
 	if Input.is_key_pressed(KEY_1): buttons |= 32
 	if Input.is_key_pressed(KEY_2): buttons |= 64
+	if Input.is_key_pressed(KEY_G): buttons |= 128 | (selected_school << 8)
+	if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE): buttons |= 1024
+	if region_chosen and landing_seconds > 3: buttons |= 8192 | (selected_region << 14)
 	bytes.put_u16(buttons)
-	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * 6
+	var target_distance := 30.0 if buttons & 1024 else 6.0
+	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * target_distance
 	bytes.put_u16(int(round(target.x * 10)) & 65535)
 	bytes.put_u16(int(round(target.z * 10)) & 65535)
 	bytes.put_u8(0)
@@ -302,7 +372,8 @@ func _process(delta: float) -> void:
 	for i in PLAYERS:
 		if i != local_slot and players[i].visible:
 			players[i].position = players[i].position.lerp(targets[i], minf(1.0, delta * 12.0))
-	var center := players[local_slot].position + Vector3(0, 1.5, 0)
+	var subject := players[local_slot ^ 1] if local_state == 2 and players[local_slot ^ 1].visible else players[local_slot]
+	var center := subject.position + Vector3(0, 1.5, 0)
 	var aiming := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
 	var distance := 3.0 if aiming else 5.0
 	var shoulder := Vector3(-sin(yaw), 0, cos(yaw)) * 0.8
@@ -314,10 +385,15 @@ func _process(delta: float) -> void:
 		hud_timer = 0
 		var a: String = "—" if current_spells[0] == 0 else SPELLS[current_spells[0] - 1]
 		var b: String = "—" if current_spells[1] == 0 else SPELLS[current_spells[1] - 1]
-		hud.text = "ЗДОРОВЬЕ %d   БРОНЯ %d   ТУМАН %.0f м   МАНА %d/%d/%d/%d\nQ %s (%.1f)    E %s (%.1f)\nWASD движение · мышь камера · ЛКМ импульс · F подобрать/поднять" % [current_hp, current_armor, fog_radius, current_mana[0], current_mana[1], current_mana[2], current_mana[3], a, current_cool[0], b, current_cool[1]]
+		var condition := "НАБЛЮДЕНИЕ ЗА НАПАРНИКОМ" if local_state == 2 else "ВЫ УПАЛИ: %d с" % down_seconds if local_state == 1 else "ЗДОРОВЬЕ %d   БРОНЯ %d" % [current_hp, current_armor]
+		if landing_seconds > 3:
+			condition = "ВЫБОР ВЫСАДКИ: %d с · 7 крепость · 8 лес · 9 лагерь · 0 руины · выбран %d" % [landing_seconds - 3, selected_region + 1]
+		elif landing_seconds > 0:
+			condition = "ВЫСАДКА: бой через %d с" % landing_seconds
+		hud.text = result_message if not result_message.is_empty() else "%s   НАПАРНИК %d HP   ТУМАН %.0f м   МАНА %d/%d/%d/%d\nQ %s (%.1f)    E %s (%.1f)\nWASD движение · мышь камера · ЛКМ импульс · F подобрать/поднять · F+Q/E заменить\n3–6 выбрать ману: %d · G передать 3 · СКМ метка" % [condition, mate_hp, fog_radius, current_mana[0], current_mana[1], current_mana[2], current_mana[3], a, current_cool[0], b, current_cool[1], selected_school + 1]
 
 func _read_snapshot(packet: PackedByteArray) -> void:
-	if packet.size() < 224 or packet[0] != 2:
+	if packet.size() < 229 or packet[0] != 2:
 		return
 	var reader := StreamPeerBuffer.new()
 	reader.big_endian = false
@@ -331,7 +407,10 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	local_slot = reader.get_u8()
 	var winner := reader.get_u8()
 	var draw := reader.get_u8()
-	fog_radius = float(reader.get_u16()) / 10.0
+	var next_fog := float(reader.get_u16()) / 10.0
+	if absf(next_fog - fog_radius) > 0.1:
+		fog_radius = next_fog
+		_update_fog_ring()
 	current_spells[0] = reader.get_u8()
 	current_spells[1] = reader.get_u8()
 	var kits := reader.get_u8()
@@ -341,7 +420,7 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	var loot_count := reader.get_u8()
 	var wall_count := reader.get_u8()
 	var zone_count := reader.get_u8()
-	reader.get_u8()
+	landing_seconds = reader.get_u8()
 	current_cool[0] = float(reader.get_u16()) / 10.0
 	current_cool[1] = float(reader.get_u16()) / 10.0
 	reader.get_u16()
@@ -355,15 +434,20 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var state := reader.get_u8()
 		var team := reader.get_u8()
 		var marked := reader.get_u8()
-		reader.get_u8()
+		var down_left := reader.get_u8()
 		var target := Vector3(x, 0, z)
 		players[i].visible = state != 2
 		if i == local_slot:
 			players[i].position = players[i].position.lerp(target, 0.35) if players[i].position.distance_to(target) < 8 else target
 			current_hp = hp
 			current_armor = armor
+			local_state = state
+			down_seconds = down_left
+			crosshair.visible = state == 0
 		else:
 			targets[i] = target
+			if i == (local_slot ^ 1):
+				mate_hp = hp
 		players[i].rotation.y = -angle
 		var body := players[i].get_child(0) as MeshInstance3D
 		var material := body.mesh.material as StandardMaterial3D
@@ -396,5 +480,11 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var z := float(reader.get_16()) / 10.0
 		var team := reader.get_u8()
 		zone_nodes[i].position = Vector3(x, 0, z)
+	var ping_x := float(reader.get_16()) / 10.0
+	var ping_z := float(reader.get_16()) / 10.0
+	var ping_seconds := reader.get_u8()
+	ping_node.visible = ping_seconds > 0
+	ping_node.position = Vector3(ping_x, 0, ping_z)
 	if winner > 0 or draw > 0:
-		hud.text = "НИЧЬЯ" if draw > 0 else ("ПОБЕДА" if winner - 1 == local_slot / 2 else "МАТЧ ЗАВЕРШЁН")
+		result_message = "НИЧЬЯ" if draw > 0 else ("ПОБЕДА" if winner - 1 == local_slot / 2 else "МАТЧ ЗАВЕРШЁН")
+		crosshair.visible = false

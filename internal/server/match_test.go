@@ -170,9 +170,127 @@ func TestIceWallAbsorbsProjectilesAndMarkStaysWithDuo(t *testing.T) {
 func TestHeatZonesExpire(t *testing.T) {
 	m := fixture()
 	m.Zones = []Zone{{X: 0, Z: 0, Start: 0, Until: 1}}
-	m.Ticks = 30
+	m.Ticks = 690
 	m.Step()
 	if len(m.Zones) != 0 {
 		t.Fatal("expired zones still consume simulation time")
+	}
+}
+
+func TestReplaceSpellDropsOldAndPreservesCooldown(t *testing.T) {
+	m := fixture()
+	p := &m.P[0]
+	p.X, p.Z = 0, 0
+	p.Spells = [2]int{0, 2}
+	p.Cool[0] = 9
+	p.Cool[4] = 3
+	m.Loot = []Loot{{X: 0, Z: 0, Kind: 0, Value: 4}}
+	p.Buttons = interact | spellOne
+	m.interact(0, 1)
+	if p.Spells[0] != 4 || p.Spells[1] != 2 || !m.Loot[0].Taken || len(m.Loot) != 2 || m.Loot[1].Value != 0 {
+		t.Fatalf("replacement failed: %+v %+v", p.Spells, m.Loot)
+	}
+	if p.Cool[0] != 9 || p.Cool[4] != 3 {
+		t.Fatal("replacement reset spell cooldown")
+	}
+	m.interact(0, 1.1)
+	if p.Spells[0] != 4 {
+		t.Fatal("held pickup immediately reacquired dropped spell")
+	}
+	m.interact(0, 1.5)
+	if p.Spells[0] != 4 {
+		t.Fatal("held pickup reacquired dropped spell after delay")
+	}
+}
+
+func TestManaTransferAndDuoPing(t *testing.T) {
+	m := fixture()
+	m.Ticks = 690
+	a := &m.P[0]
+	a.X, a.Z = 0, 0
+	a.Mana[2] = 6
+	a.Buttons = dropMana | (2 << 8) | ping
+	a.AimX = 20
+	a.AimZ = 0
+	m.Step()
+	if a.Mana[2] != 3 || m.Loot[len(m.Loot)-1].Kind != 1 || m.Loot[len(m.Loot)-1].Value != 2 {
+		t.Fatal("mana transfer failed")
+	}
+	if m.Pings[0].X != 20 || m.Pings[1].Until != 0 {
+		t.Fatal("ping leaked to other team")
+	}
+	firstCount := len(m.Loot)
+	m.Step()
+	if len(m.Loot) != firstCount {
+		t.Fatal("held drop duplicated mana")
+	}
+	teammate := m.Snapshot(1)
+	opponent := m.Snapshot(2)
+	if teammate[len(teammate)-1] == 0 || opponent[len(opponent)-1] != 0 {
+		t.Fatal("ping not restricted to duo")
+	}
+}
+
+func TestPillarBlocksMovementAndProjectile(t *testing.T) {
+	m := fixture()
+	m.Ticks = 690
+	a, b := &m.P[0], &m.P[2]
+	a.X, a.Z, a.Yaw = 0, 0, 0
+	b.X, b.Z = 34, 0
+	m.attack(0, 40, 24, false)
+	if b.HP != 100 {
+		t.Fatal("pillar did not block projectile")
+	}
+	a.X, a.Z = 29.8, 0
+	a.MoveX = 1
+	for i := 0; i < 15; i++ {
+		m.Step()
+	}
+	if a.X >= 30 {
+		t.Fatalf("player crossed pillar: %f", a.X)
+	}
+}
+
+func TestLandingLeaderChoiceAndProtection(t *testing.T) {
+	m := fixture()
+	leader := make([]byte, 13)
+	binary.LittleEndian.PutUint16(leader, 1)
+	binary.LittleEndian.PutUint16(leader[6:], landSelect|2<<14)
+	m.Input(0, leader)
+	mate := make([]byte, 13)
+	binary.LittleEndian.PutUint16(mate, 1)
+	binary.LittleEndian.PutUint16(mate[6:], landSelect|1<<14)
+	m.Input(1, mate)
+	m.Ticks = 599
+	m.Step()
+	if m.P[0].X < 145 || m.P[1].X < 145 {
+		t.Fatalf("leader landing choice ignored: %+v %+v", m.P[0].X, m.P[1].X)
+	}
+	start := m.P[0].X
+	m.P[0].MoveX = 1
+	m.Step()
+	if m.P[0].X != start {
+		t.Fatal("player moved during landing protection")
+	}
+	m.Ticks = 689
+	m.Step()
+	if m.P[0].X <= start {
+		t.Fatal("player did not move when landing opened")
+	}
+	if len(m.Loot) < 200 {
+		t.Fatal("starter loot not placed at landing pads")
+	}
+}
+
+func TestSimultaneousFinalEliminationIsDraw(t *testing.T) {
+	m := fixture()
+	for i := 2; i < 16; i++ {
+		m.eliminate(i)
+	}
+	m.hurt(0, 110, false)
+	m.hurt(1, 110, false)
+	m.resolve()
+	if !m.Done() || !m.Draw || m.Winner != -1 {
+		t.Fatalf("expected draw, winner=%d draw=%v", m.Winner, m.Draw)
 	}
 }

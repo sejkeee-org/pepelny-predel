@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSixteenAuthenticatedPlayersFormEightDuos(t *testing.T) {
@@ -126,5 +127,19 @@ func TestSixteenAuthenticatedPlayersFormEightDuos(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &resumed)
 	if rec.Code != 200 || resumed.Ticket != tickets[0] || len(ids) != 16 {
 		t.Fatal("reconnect entered queue again")
+	}
+}
+
+func TestDisconnectedPlayerStopsMovingAndReviving(t *testing.T) {
+	m := fixture()
+	p := &m.P[0]
+	p.MoveX = 1
+	p.Buttons = interact
+	p.Revive = 3
+	now := time.Now()
+	s := &Server{sessions: map[string]*Session{"ticket": {MatchID: "test", Slot: 0, LastSeen: now.Add(-time.Second)}}}
+	s.expireInputs(m, "test", now)
+	if p.MoveX != 0 || p.Buttons != 0 || p.Revive != 0 {
+		t.Fatal("stale input remained active")
 	}
 }

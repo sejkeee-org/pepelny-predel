@@ -416,6 +416,7 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 		}
 		s.mu.Lock()
 		for id, m := range s.matches {
+			s.expireInputs(m, id, time.Now())
 			m.Step()
 			if count%3 == 0 {
 				for _, p := range s.sessions {
@@ -428,10 +429,29 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 			}
 			if m.Done() && time.Since(m.Ended) > time.Minute {
 				delete(s.matches, id)
+				for ticket, p := range s.sessions {
+					if p.MatchID == id {
+						delete(s.sessions, ticket)
+						if s.byUser[p.ID] == p {
+							delete(s.byUser, p.ID)
+						}
+					}
+				}
 			}
 		}
 		s.mu.Unlock()
 		count++
+	}
+}
+func (s *Server) expireInputs(m *Match, id string, now time.Time) {
+	for _, p := range s.sessions {
+		if p.MatchID == id && now.Sub(p.LastSeen) > 500*time.Millisecond {
+			player := &m.P[p.Slot]
+			player.MoveX = 0
+			player.MoveZ = 0
+			player.Buttons = 0
+			player.Revive = 0
+		}
 	}
 }
 func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }

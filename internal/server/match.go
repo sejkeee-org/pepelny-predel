@@ -11,12 +11,15 @@ import (
 
 const players = 16
 const (
-	impulse  = 1 << 1
-	spellOne = 1 << 2
-	spellTwo = 1 << 3
-	interact = 1 << 4
-	heal     = 1 << 5
-	plate    = 1 << 6
+	impulse    = 1 << 1
+	spellOne   = 1 << 2
+	spellTwo   = 1 << 3
+	interact   = 1 << 4
+	heal       = 1 << 5
+	plate      = 1 << 6
+	dropMana   = 1 << 7
+	ping       = 1 << 10
+	landSelect = 1 << 13
 )
 
 var schools = [8]int{0, 0, 1, 1, 2, 2, 3, 3}
@@ -42,6 +45,11 @@ type Player struct {
 	MarkedTeam                                                                   int
 	BurnUntil, BurnDPS                                                           float64
 	PyroNext                                                                     [players]float64
+	PickupLockUntil                                                              float64
+	PickupHeld                                                                   bool
+	DropHeld, PingHeld                                                           bool
+	Region                                                                       int
+	HasRegion                                                                    bool
 }
 type Loot struct {
 	X, Z        float64
@@ -53,6 +61,7 @@ type Zone struct {
 	X, Z, Start, Until float64
 	Team               int
 }
+type Ping struct{ X, Z, Until float64 }
 type Match struct {
 	ID             string
 	Started, Ended time.Time
@@ -61,6 +70,7 @@ type Match struct {
 	Loot           []Loot
 	Walls          []Wall
 	Zones          []Zone
+	Pings          [8]Ping
 	Winner         int
 	Draw           bool
 }
@@ -76,9 +86,6 @@ func NewMatch(id string, ids []int64) *Match {
 		p.HP = 100
 		p.Team = i / 2
 		p.Spells = [2]int{-1, -1}
-		for j := 0; j < 4; j++ {
-			m.Loot = append(m.Loot, Loot{X: p.X + float64(j%2)*3 - 2, Z: p.Z + float64(j/2)*3 - 2, Kind: 0, Value: j % 8}, Loot{X: p.X + float64(j%2)*4 + 2, Z: p.Z + float64(j/2)*4 + 2, Kind: 1, Value: j % 4})
-		}
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(id))
@@ -107,6 +114,10 @@ func (m *Match) Input(slot int, b []byte) {
 	p.MoveZ = float64(int8(b[3])) / 127
 	p.Yaw = float64(binary.LittleEndian.Uint16(b[4:])) * 2 * math.Pi / 65535
 	p.Buttons = binary.LittleEndian.Uint16(b[6:])
+	if p.Buttons&landSelect != 0 {
+		p.Region = int((p.Buttons >> 14) & 3)
+		p.HasRegion = true
+	}
 	p.AimX = float64(int16(binary.LittleEndian.Uint16(b[8:]))) / 10
 	p.AimZ = float64(int16(binary.LittleEndian.Uint16(b[10:]))) / 10
 	p.Seq = seq
@@ -117,6 +128,14 @@ func (m *Match) Step() {
 	}
 	m.Ticks++
 	now := float64(m.Ticks) / 30
+	if m.Ticks == 600 {
+		m.assignSpawns()
+		return
+	}
+	if m.Ticks < 690 {
+		return
+	}
+	elapsed := now - 23
 	for i := range m.P {
 		p := &m.P[i]
 		if p.Dead {
@@ -147,10 +166,36 @@ func (m *Match) Step() {
 			mx /= length
 			mz /= length
 		}
-		p.X = clamp(p.X+mx*speed/30, -238, 238)
-		p.Z = clamp(p.Z+mz*speed/30, -238, 238)
+		xNext := clamp(p.X+mx*speed/30, -238, 238)
+		if !m.obstacleAt(xNext, p.Z) {
+			p.X = xNext
+		}
+		zNext := clamp(p.Z+mz*speed/30, -238, 238)
+		if !m.obstacleAt(p.X, zNext) {
+			p.Z = zNext
+		}
+		if p.Buttons&ping != 0 {
+			if !p.PingHeld && math.Hypot(p.AimX-p.X, p.AimZ-p.Z) <= 40 {
+				m.Pings[p.Team] = Ping{X: clamp(p.AimX, -238, 238), Z: clamp(p.AimZ, -238, 238), Until: now + 5}
+			}
+			p.PingHeld = true
+		} else {
+			p.PingHeld = false
+		}
 		if p.Down {
 			continue
+		}
+		if p.Buttons&dropMana != 0 {
+			if !p.DropHeld {
+				school := int((p.Buttons >> 8) & 3)
+				if p.Mana[school] >= 3 {
+					p.Mana[school] -= 3
+					m.Loot = append(m.Loot, Loot{X: p.X + 1, Z: p.Z, Kind: 1, Value: school})
+				}
+			}
+			p.DropHeld = true
+		} else {
+			p.DropHeld = false
 		}
 		if p.Buttons&impulse != 0 && now >= p.ImpulseCool {
 			m.attack(i, 18, 10, false)
@@ -158,16 +203,17 @@ func (m *Match) Step() {
 			p.HealUntil = 0
 			p.PlateUntil = 0
 		}
-		if p.Buttons&spellOne != 0 {
+		if p.Buttons&spellOne != 0 && p.Buttons&interact == 0 {
 			m.cast(i, 0, now)
 		}
-		if p.Buttons&spellTwo != 0 {
+		if p.Buttons&spellTwo != 0 && p.Buttons&interact == 0 {
 			m.cast(i, 1, now)
 		}
 		if p.Buttons&interact != 0 {
 			m.interact(i, now)
 		} else {
 			p.Revive = 0
+			p.PickupHeld = false
 		}
 		if p.Buttons&heal != 0 && p.Medkits > 0 && p.HP < 100 && p.HealUntil == 0 {
 			p.HealUntil = now + 3.5
@@ -188,17 +234,17 @@ func (m *Match) Step() {
 			p.Plates--
 			p.PlateUntil = 0
 		}
-		radius := m.radius(now)
-		if math.Hypot(p.X, p.Z) > radius && now >= 120 {
+		radius := m.radius(elapsed)
+		if math.Hypot(p.X, p.Z) > radius && elapsed >= 120 {
 			damage := 4.
-			if now >= 300 {
+			if elapsed >= 300 {
 				damage = 7
 			}
-			if now >= 480 {
+			if elapsed >= 480 {
 				damage = 11
 			}
-			if now >= 660 {
-				damage = 12 + 4*math.Floor((now-660)/20)
+			if elapsed >= 660 {
+				damage = 12 + 4*math.Floor((elapsed-660)/20)
 			}
 			m.hurt(i, damage/30, true)
 		}
@@ -222,6 +268,32 @@ func (m *Match) Step() {
 		if m.Zones[i].Until <= now {
 			m.Zones = append(m.Zones[:i], m.Zones[i+1:]...)
 			i--
+		}
+	}
+}
+func (m *Match) assignSpawns() {
+	areas := [4][2]float64{{0, 0}, {0, -145}, {145, 0}, {0, 145}}
+	counts := [4]int{}
+	for team := 0; team < 8; team++ {
+		leader, mate := &m.P[team*2], &m.P[team*2+1]
+		region := team % 4
+		if mate.HasRegion {
+			region = mate.Region
+		}
+		if leader.HasRegion {
+			region = leader.Region
+		}
+		order := counts[region]
+		counts[region]++
+		angle := float64(order) * 2 * math.Pi / 8
+		cx, cz := areas[region][0]+math.Cos(angle)*50, areas[region][1]+math.Sin(angle)*50
+		for slot, p := range []*Player{leader, mate} {
+			offset := float64(slot*4 - 2)
+			p.X = cx - math.Sin(angle)*offset
+			p.Z = cz + math.Cos(angle)*offset
+			for j := 0; j < 4; j++ {
+				m.Loot = append(m.Loot, Loot{X: p.X + float64(j%2)*3 - 2, Z: p.Z + float64(j/2)*3 - 2, Kind: 0, Value: (region*2 + j) % 8}, Loot{X: p.X + float64(j%2)*4 + 2, Z: p.Z + float64(j/2)*4 + 2, Kind: 1, Value: j % 4})
+			}
 		}
 	}
 }
@@ -326,6 +398,9 @@ func (m *Match) attack(i int, rangeM, damage float64, slow bool) int {
 	if best >= 0 {
 		endX, endZ = m.P[best].X, m.P[best].Z
 	}
+	if staticBlocked(p.X, p.Z, endX, endZ) {
+		return -1
+	}
 	if wall := m.wallAtLine(p.X, p.Z, endX, endZ); wall != nil {
 		wall.HP -= damage
 		return -1
@@ -356,7 +431,50 @@ func (m *Match) wallAtLine(x, z, tx, tz float64) *Wall {
 	}
 	return hit
 }
-func (m *Match) blocked(x, z, tx, tz float64) bool { return m.wallAtLine(x, z, tx, tz) != nil }
+func (m *Match) blocked(x, z, tx, tz float64) bool {
+	return m.wallAtLine(x, z, tx, tz) != nil || staticBlocked(x, z, tx, tz)
+}
+func pillarCenters() [][2]float64 {
+	areas := [4][2]float64{{0, 0}, {0, -145}, {145, 0}, {0, 145}}
+	centers := make([][2]float64, 0, 48)
+	for _, a := range areas {
+		for n := 0; n < 12; n++ {
+			angle := float64(n) * 2 * math.Pi / 12
+			centers = append(centers, [2]float64{a[0] + math.Cos(angle)*32, a[1] + math.Sin(angle)*32})
+		}
+	}
+	return centers
+}
+
+var staticPillars = pillarCenters()
+
+func staticBlocked(x, z, tx, tz float64) bool {
+	dx, dz := tx-x, tz-z
+	length2 := dx*dx + dz*dz
+	if length2 == 0 {
+		return false
+	}
+	for _, c := range staticPillars {
+		u := clamp(((c[0]-x)*dx+(c[1]-z)*dz)/length2, 0, 1)
+		if math.Hypot(x+u*dx-c[0], z+u*dz-c[1]) < 1.8 {
+			return true
+		}
+	}
+	return false
+}
+func (m *Match) obstacleAt(x, z float64) bool {
+	for _, c := range staticPillars {
+		if math.Hypot(x-c[0], z-c[1]) < 2.1 {
+			return true
+		}
+	}
+	for _, w := range m.Walls {
+		if w.HP > 0 && math.Hypot(x-w.X, z-w.Z) < 2.4 {
+			return true
+		}
+	}
+	return false
+}
 func (m *Match) cast(i, slot int, now float64) {
 	p := &m.P[i]
 	sp := p.Spells[slot]
@@ -437,6 +555,9 @@ func (m *Match) interact(i int, now float64) {
 		return
 	}
 	p.Revive = 0
+	if p.PickupHeld || now < p.PickupLockUntil {
+		return
+	}
 	best := -1
 	dist := 2.
 	for j := range m.Loot {
@@ -454,6 +575,7 @@ func (m *Match) interact(i int, now float64) {
 		return
 	}
 	l := &m.Loot[best]
+	drop := -1
 	switch l.Kind {
 	case 0:
 		if p.Spells[0] == l.Value || p.Spells[1] == l.Value {
@@ -464,7 +586,19 @@ func (m *Match) interact(i int, now float64) {
 		} else if p.Spells[1] < 0 {
 			p.Spells[1] = l.Value
 		} else {
-			return
+			slot := -1
+			if p.Buttons&spellOne != 0 {
+				slot = 0
+			} else if p.Buttons&spellTwo != 0 {
+				slot = 1
+			}
+			if slot < 0 {
+				return
+			}
+			old := p.Spells[slot]
+			p.Spells[slot] = l.Value
+			drop = old
+			p.PickupLockUntil = now + .4
 		}
 	case 1:
 		p.Mana[l.Value] = uint8(math.Min(12, float64(p.Mana[l.Value])+3))
@@ -482,6 +616,10 @@ func (m *Match) interact(i int, now float64) {
 		p.Plates++
 	}
 	l.Taken = true
+	p.PickupHeld = true
+	if drop >= 0 {
+		m.Loot = append(m.Loot, Loot{X: p.X + 1, Z: p.Z, Kind: 0, Value: drop})
+	}
 }
 func (m *Match) Snapshot(slot int) []byte {
 	p := &m.P[slot]
@@ -494,13 +632,16 @@ func (m *Match) Snapshot(slot int) []byte {
 	if m.Draw {
 		b[9] = 1
 	}
-	binary.LittleEndian.PutUint16(b[10:], uint16(math.Round(m.radius(float64(m.Ticks)/30)*10)))
+	now := float64(m.Ticks) / 30
+	binary.LittleEndian.PutUint16(b[10:], uint16(math.Round(m.radius(now-23)*10)))
+	if now < 23 {
+		b[23] = byte(math.Ceil(23 - now))
+	}
 	b[12] = byte(p.Spells[0] + 1)
 	b[13] = byte(p.Spells[1] + 1)
 	b[14] = p.Medkits
 	b[15] = p.Plates
 	copy(b[16:20], p.Mana[:])
-	now := float64(m.Ticks) / 30
 	for slot, sp := range p.Spells {
 		if sp >= 0 {
 			binary.LittleEndian.PutUint16(b[24+slot*2:], uint16(math.Round(math.Max(0, p.Cool[sp]-now)*10)))
@@ -523,6 +664,9 @@ func (m *Match) Snapshot(slot int) []byte {
 		b[o+9] = byte(q.Team)
 		if i != slot && q.MarkedTeam == p.Team && float64(m.Ticks)/30 < q.MarkedUntil {
 			b[o+10] = 1
+		}
+		if q.Down {
+			b[o+11] = byte(clamp(math.Ceil(q.DownUntil-now), 0, 20))
 		}
 	}
 	var nearby []int
@@ -570,6 +714,13 @@ func (m *Match) Snapshot(slot int) []byte {
 		b = append(b, item[:]...)
 		b[22]++
 	}
+	var marker [5]byte
+	if ping := m.Pings[p.Team]; ping.Until > now {
+		binary.LittleEndian.PutUint16(marker[0:], uint16(int16(math.Round(ping.X*10))))
+		binary.LittleEndian.PutUint16(marker[2:], uint16(int16(math.Round(ping.Z*10))))
+		marker[4] = byte(clamp(math.Ceil(ping.Until-now), 0, 5))
+	}
+	b = append(b, marker[:]...)
 	return b
 }
 func (m *Match) Done() bool { return !m.Ended.IsZero() }
