@@ -1,0 +1,47 @@
+name: Native Client Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Godot and export templates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/godot "$HOME/.local/share/godot/export_templates/4.7.2.stable"
+          gh release download 4.7.2-stable -R godotengine/godot -p 'Godot_v4.7.2-stable_linux.x86_64.zip' -p 'Godot_v4.7.2-stable_export_templates.tpz' -D /tmp/godot
+          unzip -q /tmp/godot/Godot_v4.7.2-stable_linux.x86_64.zip -d /tmp/godot
+          unzip -q /tmp/godot/Godot_v4.7.2-stable_export_templates.tpz 'templates/*' -d /tmp/godot
+          mv /tmp/godot/templates/* "$HOME/.local/share/godot/export_templates/4.7.2.stable/"
+          chmod +x /tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+          echo /tmp/godot >> "$GITHUB_PATH"
+      - name: Export desktop clients
+        run: |
+          GODOT=/tmp/godot/Godot_v4.7.2-stable_linux.x86_64
+          "$GODOT" --headless --path client --editor --quit
+          mkdir -p client/build/linux client/build/windows client/build/macos
+          "$GODOT" --headless --path client --export-release Linux
+          "$GODOT" --headless --path client --export-release 'Windows Desktop'
+          "$GODOT" --headless --path client --export-release macOS
+          cd client/build/linux && zip -q pepelny-predel-linux.zip pepelny-predel.x86_64
+          cd ../windows && zip -q pepelny-predel-windows.zip pepelny-predel.exe
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" client/build/linux/pepelny-predel-linux.zip client/build/windows/pepelny-predel-windows.zip client/build/macos/pepelny-predel.zip --generate-notes
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: native-clients
+          path: |
+            client/build/linux/pepelny-predel-linux.zip
+            client/build/windows/pepelny-predel-windows.zip
+            client/build/macos/pepelny-predel.zip

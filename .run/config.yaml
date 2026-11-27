@@ -1,0 +1,32 @@
+http_addr:
+  type: string
+  value: ":8090"
+  writable: false
+udp_addr:
+  type: string
+  value: ":8091"
+  writable: false
+game_name:
+  type: string
+  value: pepelny-predel
+  writable: false
+auth_service:
+  type: string
+  value: negotiation
+  writable: false
+matchmaking_service:
+  type: string
+  value: dungeon-master
+  writable: false
+negotiation_url:
+  type: string
+  value: http://localhost:8081
+  writable: false
+dungeon_master_url:
+  type: string
+  value: http://localhost:8082
+  writable: false
+discovery_ttl:
+  type: duration
+  value: 30s
+  writable: true

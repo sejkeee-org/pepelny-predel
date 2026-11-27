@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pepelny-predel
+  namespace: dot-yes
+spec:
+  # A match lives in process memory. Keep one authoritative replica.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pepelny-predel
+  template:
+    metadata:
+      labels:
+        app: pepelny-predel
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8090"
+    spec:
+      containers:
+        - name: pepelny-predel
+          image: sejkeee/pepelny-predel:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8090
+            - name: game
+              containerPort: 8091
+              protocol: UDP
+          env:
+            - name: CONFIG_PATH
+              value: /app/.run/config.yaml
+            - name: CITADEL_INSTANCES
+              value: citadel:80
+            - name: DEPLOY_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PUBLIC_PORT
+              value: "8090"
+            - name: PUBLIC_UDP_PORT
+              value: "30091"
+            - name: INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dungeon-master-secrets
+                  key: internal_token
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1000m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pepelny-predel
+  namespace: dot-yes
+spec:
+  selector:
+    app: pepelny-predel
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pepelny-predel-udp
+  namespace: dot-yes
+spec:
+  type: NodePort
+  selector:
+    app: pepelny-predel
+  ports:
+    - name: game
+      protocol: UDP
+      port: 8091
+      targetPort: game
+      nodePort: 30091
