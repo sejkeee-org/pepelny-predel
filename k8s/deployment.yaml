@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: pepelny-predel
+  name: pepelny-predel-match
   namespace: dot-yes
 spec:
   # A match lives in process memory. Keep one authoritative replica.
@@ -10,18 +10,20 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app: pepelny-predel
+      app: pepelny-predel-match
   template:
     metadata:
       labels:
-        app: pepelny-predel
+        app: pepelny-predel-match
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: /metrics
         prometheus.io/port: "8090"
     spec:
+      nodeSelector:
+        dot-yes/game: "true"
       containers:
-        - name: pepelny-predel
+        - name: pepelny-predel-match
           image: sejkeee/pepelny-predel:latest
           imagePullPolicy: Always
           ports:
@@ -63,32 +65,3 @@ spec:
             limits:
               cpu: 1000m
               memory: 256Mi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: pepelny-predel
-  namespace: dot-yes
-spec:
-  selector:
-    app: pepelny-predel
-  ports:
-    - name: http
-      port: 80
-      targetPort: http
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: pepelny-predel-udp
-  namespace: dot-yes
-spec:
-  type: NodePort
-  selector:
-    app: pepelny-predel
-  ports:
-    - name: game
-      protocol: UDP
-      port: 8091
-      targetPort: game
-      nodePort: 30091

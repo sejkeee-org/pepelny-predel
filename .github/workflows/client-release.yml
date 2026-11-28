@@ -24,13 +24,13 @@ jobs:
       - name: Export desktop clients
         run: |
           GODOT=/tmp/godot/Godot_v4.7.2-stable_linux.x86_64
-          "$GODOT" --headless --path client --editor --quit
-          "$GODOT" --headless --path client --script res://tests/protocol.gd
-          mkdir -p client/build/linux client/build/windows client/build/macos
-          "$GODOT" --headless --path client --export-release Linux
-          "$GODOT" --headless --path client --export-release 'Windows Desktop'
-          "$GODOT" --headless --path client --export-release macOS
-          cd client/build/linux && zip -q pepelny-predel-linux.zip pepelny-predel.x86_64
+          "$GODOT" --headless --path game-client --editor --quit
+          "$GODOT" --headless --path game-client --script res://tests/protocol.gd
+          mkdir -p game-client/build/linux game-client/build/windows game-client/build/macos
+          "$GODOT" --headless --path game-client --export-release Linux
+          "$GODOT" --headless --path game-client --export-release 'Windows Desktop'
+          "$GODOT" --headless --path game-client --export-release macOS
+          cd game-client/build/linux && zip -q pepelny-predel-linux.zip pepelny-predel.x86_64
           cd ../windows && zip -q pepelny-predel-windows.zip pepelny-predel.exe
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
@@ -38,12 +38,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" client/build/linux/pepelny-predel-linux.zip client/build/windows/pepelny-predel-windows.zip client/build/macos/pepelny-predel.zip --clobber
+          gh release upload "$GITHUB_REF_NAME" game-client/build/linux/pepelny-predel-linux.zip game-client/build/windows/pepelny-predel-windows.zip game-client/build/macos/pepelny-predel.zip --clobber
       - uses: actions/upload-artifact@v4
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           name: native-clients
           path: |
-            client/build/linux/pepelny-predel-linux.zip
-            client/build/windows/pepelny-predel-windows.zip
-            client/build/macos/pepelny-predel.zip
+            game-client/build/linux/pepelny-predel-linux.zip
+            game-client/build/windows/pepelny-predel-windows.zip
+            game-client/build/macos/pepelny-predel.zip

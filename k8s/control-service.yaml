@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pepelny-predel
+  namespace: dot-yes
+spec:
+  selector:
+    app: pepelny-predel-control
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

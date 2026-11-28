@@ -3,15 +3,29 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      component:
+        description: Project to deploy
+        type: choice
+        options: [all, game-control, game-server]
+        default: all
+        required: true
 permissions:
   contents: read
+concurrency:
+  group: pepelny-predel-production
+  cancel-in-progress: false
+env:
+  NAMESPACE: dot-yes
+  TAG: sha-${{ github.sha }}-${{ github.run_id }}
+  IMAGE_PLATFORM: ${{ vars.IMAGE_PLATFORM || 'linux/amd64' }}
 jobs:
-  build-and-push:
+  build-server:
+    if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-server'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout dot-yes-framework
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/dot-yes-framework
           path: dot-yes-framework
@@ -25,25 +39,52 @@ jobs:
           go test ./...
           go mod edit -replace=github.com/sejkeee/dot-yes-framework=../../dot-yes-framework
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - name: Login to Docker Hub
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+      - name: Build and push game-server
+        run: |
+          docker buildx build --platform "$IMAGE_PLATFORM" \
+            --build-context dot-yes-framework=dot-yes-framework \
+            -f game-server/Dockerfile \
+            -t "sejkeee/pepelny-predel:$TAG" -t sejkeee/pepelny-predel:latest \
+            --push .
+  build-control:
+    if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-control'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Image tags
-        id: tags
-        run: echo "dated=sejkeee/pepelny-predel:$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
+          repository: ${{ github.repository_owner }}/dot-yes-framework
+          path: dot-yes-framework
+          ref: v1.0.5
+      - uses: actions/setup-go@v5
         with:
-          context: .
-          file: .run/Dockerfile
-          build-contexts: |
-            dot-yes-framework=dot-yes-framework
-          push: true
-          tags: |
-            ${{ steps.tags.outputs.dated }}
-            sejkeee/pepelny-predel:latest
+          go-version: '1.27'
+      - name: Test
+        run: |
+          go mod edit -replace=github.com/sejkeee/dot-yes-framework=./dot-yes-framework
+          go test ./...
+          go mod edit -replace=github.com/sejkeee/dot-yes-framework=../../dot-yes-framework
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: printf '%s' "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+      - name: Build and push game-control
+        run: |
+          docker buildx build --platform "$IMAGE_PLATFORM" \
+            --build-context dot-yes-framework=dot-yes-framework \
+            -f game-control/Dockerfile \
+            -t "sejkeee/pepelny-predel-control:$TAG" -t sejkeee/pepelny-predel-control:latest \
+            --push .
   deploy:
-    needs: build-and-push
+    if: always() && (needs.build-server.result == 'success' || needs.build-server.result == 'skipped') && (needs.build-control.result == 'success' || needs.build-control.result == 'skipped')
+    needs: [build-server, build-control]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -52,13 +93,21 @@ jobs:
         env:
           KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
         run: |
-          mkdir -p ~/.kube
-          printf '%s' "$KUBE_CONFIG" | base64 -d > ~/.kube/config
-          chmod 600 ~/.kube/config
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" | base64 --decode > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
       - name: Check Kubernetes API
         run: kubectl get --raw=/readyz
-      - name: Apply manifests
+      - name: Deploy game-server
+        if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-server'
         run: |
-          kubectl apply -n dot-yes -f k8s/deployment.yaml
-          kubectl rollout restart deployment/pepelny-predel -n dot-yes
-          kubectl rollout status deployment/pepelny-predel -n dot-yes --timeout=180s
+          sed "s#image: sejkeee/pepelny-predel:latest#image: sejkeee/pepelny-predel:$TAG#" k8s/deployment.yaml | kubectl apply -n "$NAMESPACE" -f -
+          kubectl rollout status -n "$NAMESPACE" deployment/pepelny-predel-match --timeout=300s
+          kubectl apply -n "$NAMESPACE" -f k8s/match-services.yaml
+      - name: Deploy game-control
+        if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-control'
+        run: |
+          sed "s#image: sejkeee/pepelny-predel-control:latest#image: sejkeee/pepelny-predel-control:$TAG#" k8s/control.yaml | kubectl apply -n "$NAMESPACE" -f -
+          kubectl rollout status -n "$NAMESPACE" deployment/pepelny-predel-control --timeout=300s
+          kubectl apply -n "$NAMESPACE" -f k8s/control-service.yaml
+          kubectl delete -n "$NAMESPACE" deployment/pepelny-predel --ignore-not-found

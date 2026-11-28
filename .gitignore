@@ -1,6 +1,6 @@
 .DS_Store
 .godot/
-client/.godot/
-client/build/
-client/exported/
+game-client/.godot/
+game-client/build/
+game-client/exported/
 *.log

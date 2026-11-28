@@ -99,7 +99,7 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	srv := &http.Server{Handler: game.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: game.InternalHandler(), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 2)
 	go func() { errCh <- srv.Serve(listener) }()
 	go func() { errCh <- game.RunUDP(ctx, udpAddr) }()
@@ -113,7 +113,7 @@ func run() error {
 			_, port, _ = net.SplitHostPort(httpAddr)
 		}
 		advertise := net.JoinHostPort(host, port)
-		if e = framework.Register(ctx, server.GameName, advertise); e != nil {
+		if e = framework.Register(ctx, server.GameName+"-match", advertise); e != nil {
 			return e
 		}
 		ttl := func() time.Duration {
@@ -123,7 +123,7 @@ func run() error {
 			}
 			return 30 * time.Second
 		}
-		go framework.KeepAlive(ctx, server.GameName, advertise, ttl)
+		go framework.KeepAlive(ctx, server.GameName+"-match", advertise, ttl)
 		if e = framework.Sync(ctx); e != nil {
 			slog.Warn("config sync failed", "error", e)
 		}

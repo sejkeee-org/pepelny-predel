@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pepelny-predel-control
+  namespace: dot-yes
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pepelny-predel-control
+  template:
+    metadata:
+      labels:
+        app: pepelny-predel-control
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8090"
+    spec:
+      nodeSelector:
+        dot-yes/worker: "true"
+      containers:
+        - name: game-control
+          image: sejkeee/pepelny-predel-control:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: CONFIG_PATH
+              value: /app/.run/config.yaml
+            - name: CITADEL_INSTANCES
+              value: citadel:80
+            - name: DEPLOY_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PUBLIC_PORT
+              value: "8090"
+            - name: NEGOTIATION_URL
+              value: http://negotiation
+            - name: DUNGEON_MASTER_URL
+              value: http://dungeon-master
+            - name: GAME_SERVER_URL
+              value: http://pepelny-predel-match
+            - name: PUBLIC_UDP_PORT
+              value: "30091"
+            - name: INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: dungeon-master-secrets
+                  key: internal_token
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

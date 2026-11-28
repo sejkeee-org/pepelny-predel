@@ -6,7 +6,7 @@ COPY --from=dot-yes-framework . /dot-yes-framework/
 RUN go mod download
 COPY . .
 RUN go test ./...
-RUN CGO_ENABLED=0 go build -trimpath -o /pepelny-predel ./cmd/pepelny-predel
+RUN CGO_ENABLED=0 go build -trimpath -o /pepelny-predel ./game-server/cmd/pepelny-predel
 
 FROM scratch
 WORKDIR /app
