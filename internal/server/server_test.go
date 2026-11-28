@@ -37,6 +37,11 @@ func TestSixteenAuthenticatedPlayersFormEightDuos(t *testing.T) {
 				t.Errorf("wrong matchmaking config: %+v", raw)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 7})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/internal/games/7/matches/active":
+			if r.Header.Get("X-Internal-Token") != "internal" {
+				t.Error("missing internal token")
+			}
+			_, _ = w.Write([]byte("[]"))
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/matchmaking/search"):
 			id, e := strconv.ParseInt(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), 10, 64)
 			if e != nil {
@@ -72,6 +77,9 @@ func TestSixteenAuthenticatedPlayersFormEightDuos(t *testing.T) {
 		t.Fatal(e)
 	}
 	if e = s.Register(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.Restore(context.Background()); e != nil {
 		t.Fatal(e)
 	}
 	var tickets []string

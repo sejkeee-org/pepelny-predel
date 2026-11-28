@@ -16,6 +16,7 @@ var pitch := -0.25
 var status_time := 0.0
 var send_time := 0.0
 var network_tick := 0
+var last_snapshot_time := 0.0
 var players: Array[Node3D] = []
 var targets: Array[Vector3] = []
 var camera: Camera3D
@@ -274,11 +275,16 @@ func _poll_status() -> void:
 		return
 	active_request = true
 	var response := await _request("GET", "/api/v1/pepelny-predel/session", "", ["Authorization: Bearer " + ticket])
+	if response.get("error","")=="invalid ticket":
+		await _renew_ticket()
+		active_request=false
+		return
 	if response.get("status", "") == "matched":
 		local_slot = int(response.get("slot", 0))
 		var host := server_url.get_slice("://", 1).get_slice(":", 0).get_slice("/", 0)
 		udp.set_dest_address(host, int(response.get("udp_port", 8091)))
 		match_ready = true
+		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		overlay.visible = false
 		hud.visible = true
 		crosshair.visible = true
@@ -286,6 +292,29 @@ func _poll_status() -> void:
 	else:
 		status_label.text = "Ожидание игроков..."
 	active_request = false
+
+func _renew_ticket() -> void:
+	var response := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected}), ["Authorization: Bearer " + access])
+	if response.has("ticket"):
+		ticket = str(response["ticket"])
+		network_tick = 0
+		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
+		return
+	if response.get("error","")=="authentication failed":
+		match_ready=false
+		ticket=""
+		overlay.visible=true
+		hud.visible=false
+		crosshair.visible=false
+		status_label.text="Сессия истекла. Войдите снова."
+		Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
+
+func _resume_match() -> void:
+	if active_request or access.is_empty():
+		return
+	active_request=true
+	await _renew_ticket()
+	active_request=false
 
 func _unhandled_input(event: InputEvent) -> void:
 	if match_ready and event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
@@ -369,6 +398,8 @@ func _process(delta: float) -> void:
 		return
 	while udp.get_available_packet_count() > 0:
 		_read_snapshot(udp.get_packet())
+	if float(Time.get_ticks_msec()) / 1000.0 - last_snapshot_time > 3.0:
+		_resume_match()
 	for i in PLAYERS:
 		if i != local_slot and players[i].visible:
 			players[i].position = players[i].position.lerp(targets[i], minf(1.0, delta * 12.0))
@@ -403,6 +434,7 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	if tick <= network_tick:
 		return
 	network_tick = tick
+	last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 	var ack := reader.get_u16()
 	local_slot = reader.get_u8()
 	var winner := reader.get_u8()

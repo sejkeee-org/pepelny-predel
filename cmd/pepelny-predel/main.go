@@ -75,10 +75,14 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	go game.RunPersistence(ctx)
 	go func() {
 		for ctx.Err() == nil {
 			attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 			e := game.Register(attempt)
+			if e == nil {
+				e = game.Restore(attempt)
+			}
 			cancel()
 			if e == nil {
 				return
@@ -136,5 +140,8 @@ func run() error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if err := game.Flush(shutdown); err != nil {
+		slog.Warn("final match checkpoint failed", "error", err)
+	}
 	return srv.Shutdown(shutdown)
 }

@@ -28,13 +28,15 @@ type Config struct {
 	ResolveAuth, ResolveDM        func(context.Context) (string, error)
 }
 type Server struct {
-	cfg      Config
-	http     *http.Client
-	mu       sync.Mutex
-	gameID   int64
-	sessions map[string]*Session
-	byUser   map[int64]*Session
-	matches  map[string]*Match
+	cfg          Config
+	http         *http.Client
+	mu           sync.Mutex
+	gameID       int64
+	ready        bool
+	sessions     map[string]*Session
+	byUser       map[int64]*Session
+	matches      map[string]*Match
+	persistQueue chan persistTask
 }
 type Session struct {
 	ID       int64
@@ -58,7 +60,7 @@ func New(cfg Config) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &Server{cfg: cfg, http: c, sessions: map[string]*Session{}, byUser: map[int64]*Session{}, matches: map[string]*Match{}}, nil
+	return &Server{cfg: cfg, http: c, sessions: map[string]*Session{}, byUser: map[int64]*Session{}, matches: map[string]*Match{}, persistQueue: make(chan persistTask, 32)}, nil
 }
 func (s *Server) base(ctx context.Context, dm bool) (string, error) {
 	if dm {
@@ -92,7 +94,7 @@ func (s *Server) call(ctx context.Context, method, endpoint, token string, body 
 		return fmt.Errorf("upstream %s returned %d", endpoint, resp.StatusCode)
 	}
 	if out != nil {
-		return json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(out)
+		return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 	}
 	return nil
 }
@@ -149,7 +151,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
-		ready := s.gameID > 0
+		ready := s.ready
 		s.mu.Unlock()
 		if !ready {
 			http.Error(w, "matchmaking unavailable", 503)
@@ -207,9 +209,9 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	gid := s.gameID
+	gid, ready := s.gameID, s.ready
 	s.mu.Unlock()
-	if gid <= 0 {
+	if gid <= 0 || !ready {
 		write(w, 503, map[string]string{"error": "matchmaking unavailable"})
 		return
 	}
@@ -223,6 +225,10 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if existing := s.byUser[id]; existing != nil && existing.MatchID != "" && s.matches[existing.MatchID] != nil {
 		existing.LastSeen = time.Now()
+		if m := s.matches[existing.MatchID]; m != nil && m.Ticks == 0 {
+			m.P[existing.Slot].Class = body.Class
+			existing.Class = body.Class
+		}
 		ticket := existing.Ticket
 		s.mu.Unlock()
 		write(w, 200, map[string]any{"ticket": ticket, "status": "matched"})
@@ -308,6 +314,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if st.Status == "matched" && len(st.Players) == 16 {
 		s.mu.Lock()
 		m := s.matches[st.MatchID]
+		created := m == nil
 		if m == nil {
 			m = NewMatch(st.MatchID, st.Players)
 			s.matches[st.MatchID] = m
@@ -318,6 +325,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 				p.Slot = i
 				m.P[i].Class = p.Class
 			}
+		}
+		if created {
+			s.queuePersistLocked(m, false)
 		}
 		s.mu.Unlock()
 	}
@@ -418,6 +428,13 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 		for id, m := range s.matches {
 			s.expireInputs(m, id, time.Now())
 			m.Step()
+			if m.Done() {
+				if !m.Reported && !m.PersistPending && time.Now().After(m.NextReport) {
+					s.queuePersistLocked(m, true)
+				}
+			} else if m.Ticks > 0 && m.Ticks%150 == 0 {
+				s.queuePersistLocked(m, false)
+			}
 			if count%3 == 0 {
 				for _, p := range s.sessions {
 					if p.MatchID != id || p.Addr == nil || time.Since(p.LastSeen) > 20*time.Second {
@@ -427,7 +444,7 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 					_, _ = conn.WriteToUDP(packet, p.Addr)
 				}
 			}
-			if m.Done() && time.Since(m.Ended) > time.Minute {
+			if m.Done() && m.Reported && time.Since(m.Ended) > time.Minute {
 				delete(s.matches, id)
 				for ticket, p := range s.sessions {
 					if p.MatchID == id {

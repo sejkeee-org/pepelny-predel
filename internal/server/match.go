@@ -64,6 +64,7 @@ type Zone struct {
 type Ping struct{ X, Z, Until float64 }
 type Match struct {
 	ID             string
+	UserIDs        [players]int64
 	Started, Ended time.Time
 	Ticks          uint32
 	P              [players]Player
@@ -73,10 +74,14 @@ type Match struct {
 	Pings          [8]Ping
 	Winner         int
 	Draw           bool
+	Reported       bool      `json:"-"`
+	PersistPending bool      `json:"-"`
+	NextReport     time.Time `json:"-"`
 }
 
 func NewMatch(id string, ids []int64) *Match {
 	m := &Match{ID: id, Started: time.Now(), Winner: -1}
+	copy(m.UserIDs[:], ids)
 	for i := range m.P {
 		a := float64(i/2) * math.Pi / 4
 		offset := float64(i%2)*4 - 2
