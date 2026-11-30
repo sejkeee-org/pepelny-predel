@@ -46,7 +46,7 @@ type Player struct {
 	BurnUntil, BurnDPS                                                           float64
 	PyroNext                                                                     [players]float64
 	PickupLockUntil                                                              float64
-	PickupHeld                                                                   bool
+	PickupRequiresRelease                                                        bool
 	DropHeld, PingHeld                                                           bool
 	Region                                                                       int
 	HasRegion                                                                    bool
@@ -224,7 +224,7 @@ func (m *Match) Step() {
 			m.interact(i, now)
 		} else {
 			p.Revive = 0
-			p.PickupHeld = false
+			p.PickupRequiresRelease = false
 		}
 		if p.Buttons&heal != 0 && p.Medkits > 0 && p.HP < 100 && p.HealUntil == 0 {
 			p.HealUntil = now + 3.5
@@ -566,14 +566,14 @@ func (m *Match) interact(i int, now float64) {
 		return
 	}
 	p.Revive = 0
-	if p.PickupHeld || now < p.PickupLockUntil {
+	if p.PickupRequiresRelease || now < p.PickupLockUntil {
 		return
 	}
 	best := -1
-	dist := 2.
+	dist := 3.
 	for j := range m.Loot {
 		l := &m.Loot[j]
-		if l.Taken {
+		if l.Taken || !canPickUp(p, l) {
 			continue
 		}
 		d := math.Hypot(l.X-p.X, l.Z-p.Z)
@@ -627,9 +627,31 @@ func (m *Match) interact(i int, now float64) {
 		p.Plates++
 	}
 	l.Taken = true
-	p.PickupHeld = true
+	p.PickupLockUntil = now + .22
 	if drop >= 0 {
+		p.PickupRequiresRelease = true
+		p.PickupLockUntil = now + .4
 		m.Loot = append(m.Loot, Loot{X: p.X + 1, Z: p.Z, Kind: 0, Value: drop})
+	}
+}
+
+func canPickUp(p *Player, l *Loot) bool {
+	switch l.Kind {
+	case 0:
+		if p.Spells[0] == l.Value || p.Spells[1] == l.Value {
+			return false
+		}
+		return p.Spells[0] < 0 || p.Spells[1] < 0 || p.Buttons&(spellOne|spellTwo) != 0
+	case 1:
+		return p.Mana[l.Value] < 12
+	case 2:
+		return p.Armor < 60
+	case 3:
+		return p.Medkits < 2
+	case 4:
+		return p.Plates < 3
+	default:
+		return false
 	}
 }
 func (m *Match) Snapshot(slot int) []byte {

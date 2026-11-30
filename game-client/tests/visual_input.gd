@@ -36,5 +36,19 @@ func _run() -> void:
 		push_error("spell effect did not expire")
 		quit(1)
 		return
+	game.players[0].position = Vector3.ZERO
+	game.loot_nodes[0].visible = true
+	game.loot_nodes[0].position = Vector3(2.5, 0, 0)
+	game.loot_kinds[0] = 1
+	game.loot_values[0] = 0
+	if not game._pickup_hint().contains("F"):
+		push_error("nearby loot has no pickup prompt")
+		quit(1)
+		return
+	game.loot_nodes[0].position.x = 4.0
+	if not game._pickup_hint().contains("ближе"):
+		push_error("pickup prompt does not show range")
+		quit(1)
+		return
 	print("visual input ok")
 	quit(0)

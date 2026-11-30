@@ -203,6 +203,38 @@ func TestReplaceSpellDropsOldAndPreservesCooldown(t *testing.T) {
 	}
 }
 
+func TestHeldInteractPicksNearbyLoot(t *testing.T) {
+	m := fixture()
+	p := &m.P[0]
+	p.X, p.Z = 0, 0
+	p.Buttons = interact
+	m.Loot = []Loot{
+		{X: 1, Z: 0, Kind: 1, Value: 0},
+		{X: 2.5, Z: 0, Kind: 1, Value: 1},
+	}
+	m.interact(0, 1)
+	m.interact(0, 1.25)
+	if !m.Loot[0].Taken || !m.Loot[1].Taken || p.Mana[0] != 3 || p.Mana[1] != 3 {
+		t.Fatalf("held interact did not collect both items: %+v %+v", m.Loot, p.Mana)
+	}
+}
+
+func TestUnavailableLootDoesNotBlockPickup(t *testing.T) {
+	m := fixture()
+	p := &m.P[0]
+	p.X, p.Z = 0, 0
+	p.Medkits = 2
+	p.Buttons = interact
+	m.Loot = []Loot{
+		{X: 0.4, Z: 0, Kind: 3},
+		{X: 2.5, Z: 0, Kind: 1, Value: 2},
+	}
+	m.interact(0, 1)
+	if m.Loot[0].Taken || !m.Loot[1].Taken || p.Mana[2] != 3 {
+		t.Fatalf("unavailable item blocked nearby mana: %+v %+v", m.Loot, p.Mana)
+	}
+}
+
 func TestManaTransferAndDuoPing(t *testing.T) {
 	m := fixture()
 	m.Ticks = 690

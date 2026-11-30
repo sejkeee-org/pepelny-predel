@@ -36,9 +36,15 @@ var vitals_panel: PanelContainer
 var vitals_label: Label
 var health_bar: ProgressBar
 var armor_bar: ProgressBar
+var stats_panel: PanelContainer
+var stats_label: Label
+var pickup_panel: PanelContainer
+var pickup_label: Label
 var crosshair: Label
 var current_hp := 100
 var current_armor := 0
+var current_kits := 0
+var current_plates := 0
 var local_state := 0
 var down_seconds := 0
 var mate_hp := 100
@@ -46,6 +52,8 @@ var current_spells := [0, 0]
 var current_cool := [0.0, 0.0]
 var current_mana := [0, 0, 0, 0]
 var loot_nodes: Array[Node3D] = []
+var loot_kinds: Array[int] = []
+var loot_values: Array[int] = []
 var wall_nodes: Array[Node3D] = []
 var zone_nodes: Array[Node3D] = []
 var obstacle_points: Array[Vector3] = []
@@ -71,9 +79,14 @@ var next_spell_fx := 0
 var spell_fx_cooldown := 0.0
 var spell_light: OmniLight3D
 var spell_light_life := 0.0
+var sent_times := PackedFloat64Array()
+var last_ack := -1
+var ping_ms := -1
+var interact_until := 0.0
 
 func _ready() -> void:
 	Engine.max_fps = 60
+	sent_times.resize(65536)
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--server="):
 			server_url = arg.trim_prefix("--server=").trim_suffix("/")
@@ -490,6 +503,8 @@ func _build_world() -> void:
 		loot.visible = false
 		add_child(loot)
 		loot_nodes.append(loot)
+		loot_kinds.append(-1)
+		loot_values.append(-1)
 	for i in 8:
 		var wall := Node3D.new()
 		for shard_index in 3:
@@ -676,6 +691,32 @@ func _build_ui() -> void:
 	armor_bar.add_theme_stylebox_override("fill", _bar_style(Color("8faec6")))
 	vitals_content.add_child(armor_bar)
 	vitals_panel.visible = false
+	stats_panel = PanelContainer.new()
+	stats_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	stats_panel.offset_left = -228
+	stats_panel.offset_right = -16
+	stats_panel.offset_top = 78
+	stats_panel.offset_bottom = 120
+	stats_panel.add_theme_stylebox_override("panel", _rune_style(Color("8faec6")))
+	layer.add_child(stats_panel)
+	stats_label = Label.new()
+	stats_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	stats_label.add_theme_color_override("font_color", Color("dce9e8"))
+	stats_panel.add_child(stats_label)
+	stats_panel.visible = false
+	pickup_panel = PanelContainer.new()
+	pickup_panel.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	pickup_panel.offset_left = -230
+	pickup_panel.offset_right = 230
+	pickup_panel.offset_top = -205
+	pickup_panel.offset_bottom = -163
+	pickup_panel.add_theme_stylebox_override("panel", _rune_style(Color("d4a86a")))
+	layer.add_child(pickup_panel)
+	pickup_label = Label.new()
+	pickup_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	pickup_label.add_theme_color_override("font_color", Color("f0d6a8"))
+	pickup_panel.add_child(pickup_label)
+	pickup_panel.visible = false
 	crosshair = Label.new()
 	crosshair.text = "+"
 	crosshair.add_theme_font_size_override("font_size", 28)
@@ -702,6 +743,8 @@ func _return_to_menu() -> void:
 	overlay.visible = true
 	hud_panel.visible = false
 	vitals_panel.visible = false
+	stats_panel.visible = false
+	pickup_panel.visible = false
 	crosshair.visible = false
 	status_label.text = "Выберите режим и начните новый матч"
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -814,6 +857,9 @@ func _poll_status() -> void:
 		overlay.visible = false
 		hud_panel.visible = true
 		vitals_panel.visible = true
+		stats_panel.visible = true
+		ping_ms = -1
+		last_ack = -1
 		crosshair.visible = true
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
@@ -832,6 +878,8 @@ func _renew_ticket() -> void:
 			overlay.visible=true
 			hud_panel.visible=false
 			vitals_panel.visible=false
+			stats_panel.visible=false
+			pickup_panel.visible=false
 			crosshair.visible=false
 			status_label.text="Подключение к матчу..." if response.get("status","")=="matched" else "Поиск нового матча..."
 			Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
@@ -842,6 +890,8 @@ func _renew_ticket() -> void:
 		overlay.visible=true
 		hud_panel.visible=false
 		vitals_panel.visible=false
+		stats_panel.visible=false
+		pickup_panel.visible=false
 		crosshair.visible=false
 		status_label.text="Сессия истекла. Войдите снова."
 		Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
@@ -856,6 +906,8 @@ func _resume_match() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if match_ready and event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		_apply_mouse_motion(event.relative)
+	if match_ready and event is InputEventKey and event.pressed and event.keycode == KEY_F:
+		interact_until = float(Time.get_ticks_msec()) / 1000.0 + 0.18
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED else Input.MOUSE_MODE_CAPTURED
 
@@ -905,6 +957,7 @@ func _send_input(direction: Vector2) -> void:
 	bytes.put_u8(1)
 	bytes.put_data(ticket.hex_decode())
 	sequence = (sequence + 1) % 65536
+	sent_times[sequence] = float(Time.get_ticks_usec()) / 1000000.0
 	bytes.put_u16(sequence)
 	bytes.put_u8(int(round(direction.x * 127)) & 255)
 	bytes.put_u8(int(round(direction.y * 127)) & 255)
@@ -914,7 +967,7 @@ func _send_input(direction: Vector2) -> void:
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT): buttons |= 2
 	if Input.is_key_pressed(KEY_Q): buttons |= 4
 	if Input.is_key_pressed(KEY_E): buttons |= 8
-	if Input.is_key_pressed(KEY_F): buttons |= 16
+	if Input.is_key_pressed(KEY_F) or float(Time.get_ticks_msec()) / 1000.0 < interact_until: buttons |= 16
 	if Input.is_key_pressed(KEY_1): buttons |= 32
 	if Input.is_key_pressed(KEY_2): buttons |= 64
 	if Input.is_key_pressed(KEY_G): buttons |= 128 | (selected_school << 8)
@@ -938,6 +991,52 @@ func _send_input(direction: Vector2) -> void:
 	bytes.put_u16(int(round(target.z * 10)) & 65535)
 	bytes.put_u8(0)
 	udp.put_packet(bytes.data_array)
+
+func _loot_name(kind: int, value: int) -> String:
+	match kind:
+		0:
+			return SPELLS[value]
+		1:
+			return "ману: " + SCHOOL_NAMES[value]
+		2:
+			return "броню"
+		3:
+			return "аптечку"
+		4:
+			return "бронепластину"
+	return "предмет"
+
+func _pickup_hint() -> String:
+	if local_state != 0 or landing_seconds > 0:
+		return ""
+	var nearest := -1
+	var distance := 4.5
+	for index in loot_nodes.size():
+		if not loot_nodes[index].visible:
+			continue
+		var kind := loot_kinds[index]
+		var value := loot_values[index]
+		if kind == 0 and (current_spells[0] == value + 1 or current_spells[1] == value + 1):
+			continue
+		if kind == 1 and current_mana[value] >= 12:
+			continue
+		if kind == 2 and current_armor >= 60:
+			continue
+		if kind == 3 and current_kits >= 2:
+			continue
+		if kind == 4 and current_plates >= 3:
+			continue
+		var item_distance := players[local_slot].position.distance_to(loot_nodes[index].position)
+		if item_distance < distance:
+			distance = item_distance
+			nearest = index
+	if nearest < 0:
+		return ""
+	if distance > 3.0:
+		return "Подойдите ближе к предмету"
+	if loot_kinds[nearest] == 0 and current_spells[0] > 0 and current_spells[1] > 0:
+		return "F + Q / E — заменить заклинание: " + _loot_name(loot_kinds[nearest], loot_values[nearest])
+	return "УДЕРЖИВАЙТЕ F — подобрать " + _loot_name(loot_kinds[nearest], loot_values[nearest])
 
 func _process(delta: float) -> void:
 	spell_fx_cooldown = maxf(0.0, spell_fx_cooldown - delta)
@@ -971,6 +1070,9 @@ func _process(delta: float) -> void:
 	hud_timer += delta
 	if hud_timer >= 0.1:
 		hud_timer = 0
+		stats_label.text = "FPS %d   ·   PING %s" % [Engine.get_frames_per_second(), "—" if ping_ms < 0 else "%d мс" % ping_ms]
+		pickup_label.text = _pickup_hint()
+		pickup_panel.visible = not pickup_label.text.is_empty() and result_message.is_empty()
 		var a: String = "—" if current_spells[0] == 0 else SPELLS[current_spells[0] - 1]
 		var b: String = "—" if current_spells[1] == 0 else SPELLS[current_spells[1] - 1]
 		var condition := "НАБЛЮДЕНИЕ ЗА НАПАРНИКОМ" if local_state == 2 else "ВЫ УПАЛИ: %d с" % down_seconds if local_state == 1 else "ЗДОРОВЬЕ %d   БРОНЯ %d" % [current_hp, current_armor]
@@ -998,6 +1100,11 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	network_tick = tick
 	last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 	var ack := reader.get_u16()
+	if ack != last_ack and sent_times[ack] > 0.0:
+		var sample := (float(Time.get_ticks_usec()) / 1000000.0 - sent_times[ack]) * 1000.0
+		if sample >= 0.0 and sample < 3000.0:
+			ping_ms = roundi(sample) if ping_ms < 0 else roundi(float(ping_ms) * 0.7 + sample * 0.3)
+			last_ack = ack
 	local_slot = reader.get_u8()
 	var winner := reader.get_u8()
 	var draw := reader.get_u8()
@@ -1007,8 +1114,8 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		_update_fog_ring()
 	current_spells[0] = reader.get_u8()
 	current_spells[1] = reader.get_u8()
-	var kits := reader.get_u8()
-	var plates := reader.get_u8()
+	current_kits = reader.get_u8()
+	current_plates = reader.get_u8()
 	for school in 4:
 		current_mana[school] = reader.get_u8()
 	var loot_count := reader.get_u8()
@@ -1057,6 +1164,8 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var z := float(reader.get_16()) / 10.0
 		var kind := reader.get_u8()
 		var value := reader.get_u8()
+		loot_kinds[i] = kind
+		loot_values[i] = value
 		loot_nodes[i].position = Vector3(x, 0, z)
 		var cube := loot_nodes[i].get_child(0) as MeshInstance3D
 		var cube_material := cube.mesh.material as StandardMaterial3D
