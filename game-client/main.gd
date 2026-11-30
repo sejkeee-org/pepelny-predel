@@ -1,6 +1,7 @@
 extends Node3D
 
 const PLAYERS := 16
+const TICK_RATE := 64
 const CLASSES := ["Пиромант", "Криомант", "Громовик", "Заступник"]
 const SPELLS := ["Огненный плевок", "Кольцо жара", "Ледяное копьё", "Ледяная стена", "Громовой клин", "Ветровой толчок", "Теневая метка", "Призрачный шаг"]
 const SCHOOL_COLORS := [Color("e77744"), Color("9edbe8"), Color("efc879"), Color("8d80c7")]
@@ -17,11 +18,15 @@ var sequence := 0
 var yaw := 0.0
 var pitch := -0.25
 var status_time := 0.0
-var send_time := 0.0
 var network_tick := 0
 var last_snapshot_time := 0.0
 var players: Array[Node3D] = []
 var targets: Array[Vector3] = []
+var target_angles: Array[float] = []
+var predicted_position := Vector3.ZERO
+var prediction_ready := false
+var prediction_positions: Array[Vector3] = []
+var prediction_sequences := PackedInt32Array()
 var player_hp_cache: Array[int] = []
 var camera: Camera3D
 var fog_mesh: ImmediateMesh
@@ -86,7 +91,11 @@ var interact_until := 0.0
 
 func _ready() -> void:
 	Engine.max_fps = 60
+	Engine.physics_ticks_per_second = TICK_RATE
 	sent_times.resize(65536)
+	prediction_positions.resize(256)
+	prediction_sequences.resize(256)
+	prediction_sequences.fill(-1)
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--server="):
 			server_url = arg.trim_prefix("--server=").trim_suffix("/")
@@ -494,6 +503,7 @@ func _build_world() -> void:
 		add_child(character)
 		players.append(character)
 		targets.append(Vector3.ZERO)
+		target_angles.append(0.0)
 		player_hp_cache.append(-1)
 	for i in 16:
 		var loot := Node3D.new()
@@ -851,6 +861,8 @@ func _poll_status() -> void:
 		var host := str(response.get("udp_host", server_url.get_slice("://", 1).get_slice(":", 0).get_slice("/", 0)))
 		udp.set_dest_address(host, int(response.get("udp_port", 8091)))
 		match_ready = true
+		prediction_ready = false
+		prediction_sequences.fill(-1)
 		menu_button.visible = false
 		result_message = ""
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
@@ -872,6 +884,8 @@ func _renew_ticket() -> void:
 	if response.has("ticket"):
 		ticket = str(response["ticket"])
 		network_tick = 0
+		prediction_ready = false
+		prediction_sequences.fill(-1)
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		if response.get("status","")=="waiting" or ticket != previous_ticket:
 			match_ready=false
@@ -915,12 +929,19 @@ func _apply_mouse_motion(relative: Vector2) -> void:
 	yaw += relative.x * mouse_sensitivity * (-1.0 if invert_mouse_x else 1.0)
 	pitch = clampf(pitch - relative.y * mouse_sensitivity * (-1.0 if invert_mouse_y else 1.0), -0.8, 0.4)
 
-func _physics_process(delta: float) -> void:
-	if not match_ready:
-		return
+func _movement_direction() -> Vector2:
 	var mx := float(Input.is_key_pressed(KEY_D)) - float(Input.is_key_pressed(KEY_A))
 	var mz := float(Input.is_key_pressed(KEY_S)) - float(Input.is_key_pressed(KEY_W))
-	var direction := Vector2(mx, mz).normalized().rotated(yaw + PI / 2.0)
+	return Vector2(mx, mz).normalized().rotated(yaw + PI / 2.0)
+
+func _physics_process(_delta: float) -> void:
+	if match_ready:
+		_send_input(_movement_direction())
+
+func _update_local_movement(delta: float) -> void:
+	if not match_ready:
+		return
+	var direction := _movement_direction()
 	for index in 4:
 		if Input.is_key_pressed(KEY_3 + index):
 			selected_school = index
@@ -931,16 +952,13 @@ func _physics_process(delta: float) -> void:
 				selected_region = index
 				region_chosen = true
 	var speed := 0.0 if landing_seconds > 0 or local_state == 2 else 1.2 if local_state == 1 else 8.0 if Input.is_key_pressed(KEY_SHIFT) else 5.5
-	var next_x: float = clampf(players[local_slot].position.x + direction.x * speed * delta, -238.0, 238.0)
-	if not _obstacle_at(Vector3(next_x, 0, players[local_slot].position.z)):
-		players[local_slot].position.x = next_x
-	var next_z: float = clampf(players[local_slot].position.z + direction.y * speed * delta, -238.0, 238.0)
-	if not _obstacle_at(Vector3(players[local_slot].position.x, 0, next_z)):
-		players[local_slot].position.z = next_z
-	send_time += delta
-	if send_time >= 1.0 / 30.0:
-		send_time = 0.0
-		_send_input(direction)
+	if prediction_ready:
+		var next_x: float = clampf(predicted_position.x + direction.x * speed * delta, -238.0, 238.0)
+		if not _obstacle_at(Vector3(next_x, 0, predicted_position.z)):
+			predicted_position.x = next_x
+		var next_z: float = clampf(predicted_position.z + direction.y * speed * delta, -238.0, 238.0)
+		if not _obstacle_at(Vector3(predicted_position.x, 0, next_z)):
+			predicted_position.z = next_z
 
 func _obstacle_at(point: Vector3) -> bool:
 	for pillar in obstacle_points:
@@ -958,6 +976,8 @@ func _send_input(direction: Vector2) -> void:
 	bytes.put_data(ticket.hex_decode())
 	sequence = (sequence + 1) % 65536
 	sent_times[sequence] = float(Time.get_ticks_usec()) / 1000000.0
+	prediction_positions[sequence % 256] = predicted_position
+	prediction_sequences[sequence % 256] = sequence
 	bytes.put_u16(sequence)
 	bytes.put_u8(int(round(direction.x * 127)) & 255)
 	bytes.put_u8(int(round(direction.y * 127)) & 255)
@@ -986,7 +1006,7 @@ func _send_input(direction: Vector2) -> void:
 			spell_fx_cooldown = 0.27
 	bytes.put_u16(buttons)
 	var target_distance := 30.0 if buttons & 1024 else 6.0
-	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * target_distance
+	var target := predicted_position + Vector3(cos(yaw), 0, sin(yaw)) * target_distance
 	bytes.put_u16(int(round(target.x * 10)) & 65535)
 	bytes.put_u16(int(round(target.z * 10)) & 65535)
 	bytes.put_u8(0)
@@ -1052,9 +1072,18 @@ func _process(delta: float) -> void:
 		_read_snapshot(udp.get_packet())
 	if float(Time.get_ticks_msec()) / 1000.0 - last_snapshot_time > 3.0:
 		_resume_match()
+	_update_local_movement(delta)
+	if prediction_ready:
+		var local_player := players[local_slot]
+		if local_player.position.distance_to(predicted_position) > 8.0:
+			local_player.position = predicted_position
+		else:
+			local_player.position = local_player.position.lerp(predicted_position, 1.0 - exp(-24.0 * delta))
+		local_player.rotation.y = -yaw
 	for i in PLAYERS:
 		if i != local_slot and players[i].visible:
-			players[i].position = players[i].position.lerp(targets[i], minf(1.0, delta * 12.0))
+			players[i].position = players[i].position.lerp(targets[i], 1.0 - exp(-12.0 * delta))
+			players[i].rotation.y = lerp_angle(players[i].rotation.y, target_angles[i], 1.0 - exp(-16.0 * delta))
 	for i in loot_nodes.size():
 		if loot_nodes[i].visible:
 			loot_nodes[i].rotation.y += delta * 1.4
@@ -1142,7 +1171,7 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		player_hp_cache[i] = hp
 		players[i].visible = state != 2
 		if i == local_slot:
-			players[i].position = players[i].position.lerp(target, 0.35) if players[i].position.distance_to(target) < 8 else target
+			_reconcile_local_position(target, ack)
 			current_hp = hp
 			current_armor = armor
 			local_state = state
@@ -1150,9 +1179,12 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 			crosshair.visible = state == 0
 		else:
 			targets[i] = target
+			target_angles[i] = -angle
+			if network_tick <= 3 or players[i].position.distance_to(target) > 8.0:
+				players[i].position = target
+				players[i].rotation.y = -angle
 			if i == (local_slot ^ 1):
 				mate_hp = hp
-		players[i].rotation.y = -angle
 		var body := players[i].get_child(0) as MeshInstance3D
 		var material := body.mesh.material as StandardMaterial3D
 		material.albedo_color = Color("f24c61") if marked == 1 else Color.from_hsv(float(team) / 8.0, 0.55, 0.85)
@@ -1196,3 +1228,21 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		menu_button.visible = true
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		crosshair.visible = false
+
+func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
+	if not prediction_ready or predicted_position.distance_to(server_position) > 8.0:
+		predicted_position = server_position
+		players[local_slot].position = server_position
+		prediction_ready = true
+		return
+	if prediction_sequences[ack % 256] != ack:
+		return
+	var correction := server_position - prediction_positions[ack % 256]
+	if correction.length() < 0.12:
+		return
+	predicted_position += correction
+	var pending := (sequence - ack + 65536) % 65536
+	for offset in range(1, mini(pending, 255) + 1):
+		var newer := (ack + offset) % 65536
+		if prediction_sequences[newer % 256] == newer:
+			prediction_positions[newer % 256] += correction

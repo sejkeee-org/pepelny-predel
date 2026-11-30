@@ -17,7 +17,7 @@ func TestBotMatchUsesOrdinaryCombat(t *testing.T) {
 	m.P[1].X = 0
 	m.P[2].X = 5
 	m.P[0].Z, m.P[1].Z, m.P[2].Z = 0, 0, 0
-	m.Ticks = 689
+	m.Ticks = 23*tickRate + (botUpdateInterval-23*tickRate%botUpdateInterval)%botUpdateInterval - 1
 	m.Step()
 	if m.P[0].HP != 100 || m.P[1].HP >= 100 || m.P[2].HP >= 100 {
 		t.Fatalf("bots did not fight under match rules: human=%v ally=%v enemy=%v", m.P[0].HP, m.P[1].HP, m.P[2].HP)

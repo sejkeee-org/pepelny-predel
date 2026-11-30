@@ -97,7 +97,7 @@ func TestFogEscalatesAndBypassesArmor(t *testing.T) {
 	p.X = 238
 	p.Z = 238
 	p.Armor = 60
-	m.Ticks = 300 * 30
+	m.Ticks = 300 * tickRate
 	m.Step()
 	if p.Armor != 60 || p.HP >= 100 {
 		t.Fatalf("fog should bypass armor: hp=%f armor=%f", p.HP, p.Armor)
@@ -117,6 +117,20 @@ func TestInputSequence(t *testing.T) {
 	m.Input(0, packet)
 	if m.P[0].MoveX != 1 {
 		t.Fatal("stale UDP input applied")
+	}
+}
+
+func TestMovementSpeedAt64Ticks(t *testing.T) {
+	m := fixture()
+	m.Ticks = 23 * tickRate
+	p := &m.P[0]
+	p.X, p.Z = 0, 0
+	p.MoveX = 1
+	for range tickRate {
+		m.Step()
+	}
+	if math.Abs(p.X-5.5) > 0.01 {
+		t.Fatalf("one second of walking moved %f meters", p.X)
 	}
 }
 
@@ -170,7 +184,7 @@ func TestIceWallAbsorbsProjectilesAndMarkStaysWithDuo(t *testing.T) {
 func TestHeatZonesExpire(t *testing.T) {
 	m := fixture()
 	m.Zones = []Zone{{X: 0, Z: 0, Start: 0, Until: 1}}
-	m.Ticks = 690
+	m.Ticks = 23 * tickRate
 	m.Step()
 	if len(m.Zones) != 0 {
 		t.Fatal("expired zones still consume simulation time")
@@ -237,7 +251,7 @@ func TestUnavailableLootDoesNotBlockPickup(t *testing.T) {
 
 func TestManaTransferAndDuoPing(t *testing.T) {
 	m := fixture()
-	m.Ticks = 690
+	m.Ticks = 23 * tickRate
 	a := &m.P[0]
 	a.X, a.Z = 0, 0
 	a.Mana[2] = 6
@@ -265,7 +279,7 @@ func TestManaTransferAndDuoPing(t *testing.T) {
 
 func TestPillarBlocksMovementAndProjectile(t *testing.T) {
 	m := fixture()
-	m.Ticks = 690
+	m.Ticks = 23 * tickRate
 	a, b := &m.P[0], &m.P[2]
 	a.X, a.Z, a.Yaw = 0, 0, 0
 	b.X, b.Z = 34, 0
@@ -293,7 +307,7 @@ func TestLandingLeaderChoiceAndProtection(t *testing.T) {
 	binary.LittleEndian.PutUint16(mate, 1)
 	binary.LittleEndian.PutUint16(mate[6:], landSelect|1<<14)
 	m.Input(1, mate)
-	m.Ticks = 599
+	m.Ticks = 20*tickRate - 1
 	m.Step()
 	if m.P[0].X < 145 || m.P[1].X < 145 {
 		t.Fatalf("leader landing choice ignored: %+v %+v", m.P[0].X, m.P[1].X)
@@ -304,7 +318,7 @@ func TestLandingLeaderChoiceAndProtection(t *testing.T) {
 	if m.P[0].X != start {
 		t.Fatal("player moved during landing protection")
 	}
-	m.Ticks = 689
+	m.Ticks = 23*tickRate - 1
 	m.Step()
 	if m.P[0].X <= start {
 		t.Fatal("player did not move when landing opened")

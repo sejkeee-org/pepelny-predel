@@ -9,7 +9,12 @@ import (
 	"time"
 )
 
-const players = 16
+const (
+	players           = 16
+	tickRate          = 64
+	botUpdateInterval = 13
+	botPickupInterval = 26
+)
 const (
 	impulse    = 1 << 1
 	spellOne   = 1 << 2
@@ -135,15 +140,15 @@ func (m *Match) Step() {
 		return
 	}
 	m.Ticks++
-	now := float64(m.Ticks) / 30
-	if m.Ticks == 600 {
+	now := float64(m.Ticks) / tickRate
+	if m.Ticks == 20*tickRate {
 		m.assignSpawns()
 		return
 	}
-	if m.Ticks < 690 {
+	if m.Ticks < 23*tickRate {
 		return
 	}
-	if m.Ticks%6 == 0 {
+	if m.Ticks%botUpdateInterval == 0 {
 		m.updateBots()
 	}
 	elapsed := now - 23
@@ -177,11 +182,11 @@ func (m *Match) Step() {
 			mx /= length
 			mz /= length
 		}
-		xNext := clamp(p.X+mx*speed/30, -238, 238)
+		xNext := clamp(p.X+mx*speed/tickRate, -238, 238)
 		if !m.obstacleAt(xNext, p.Z) {
 			p.X = xNext
 		}
-		zNext := clamp(p.Z+mz*speed/30, -238, 238)
+		zNext := clamp(p.Z+mz*speed/tickRate, -238, 238)
 		if !m.obstacleAt(p.X, zNext) {
 			p.Z = zNext
 		}
@@ -257,15 +262,15 @@ func (m *Match) Step() {
 			if elapsed >= 660 {
 				damage = 12 + 4*math.Floor((elapsed-660)/20)
 			}
-			m.hurt(i, damage/30, true)
+			m.hurt(i, damage/tickRate, true)
 		}
 		for _, z := range m.Zones {
 			if now >= z.Start && now < z.Until && z.Team != p.Team && math.Hypot(p.X-z.X, p.Z-z.Z) <= 3 {
-				m.hurt(i, 10./30, false)
+				m.hurt(i, 10./tickRate, false)
 			}
 		}
 		if now < p.BurnUntil {
-			m.hurt(i, p.BurnDPS/30, false)
+			m.hurt(i, p.BurnDPS/tickRate, false)
 		}
 	}
 	m.resolve()
@@ -346,7 +351,7 @@ func (m *Match) hurt(i int, d float64, fog bool) {
 	if p.HP <= 0 {
 		p.Down = true
 		p.HP = 40
-		p.DownUntil = float64(m.Ticks)/30 + 20
+		p.DownUntil = float64(m.Ticks)/tickRate + 20
 	}
 }
 func (m *Match) eliminate(i int) {
@@ -419,7 +424,7 @@ func (m *Match) attack(i int, rangeM, damage float64, slow bool) int {
 	if best >= 0 {
 		m.hurt(best, damage, false)
 		if slow {
-			m.P[best].SlowUntil = float64(m.Ticks)/30 + 1.5
+			m.P[best].SlowUntil = float64(m.Ticks)/tickRate + 1.5
 		}
 	}
 	return best
@@ -665,7 +670,7 @@ func (m *Match) Snapshot(slot int) []byte {
 	if m.Draw {
 		b[9] = 1
 	}
-	now := float64(m.Ticks) / 30
+	now := float64(m.Ticks) / tickRate
 	binary.LittleEndian.PutUint16(b[10:], uint16(math.Round(m.radius(now-23)*10)))
 	if now < 23 {
 		b[23] = byte(math.Ceil(23 - now))
@@ -695,7 +700,7 @@ func (m *Match) Snapshot(slot int) []byte {
 			b[o+8] = 2
 		}
 		b[o+9] = byte(q.Team)
-		if i != slot && q.MarkedTeam == p.Team && float64(m.Ticks)/30 < q.MarkedUntil {
+		if i != slot && q.MarkedTeam == p.Team && float64(m.Ticks)/tickRate < q.MarkedUntil {
 			b[o+10] = 1
 		}
 		if q.Down {

@@ -11,7 +11,7 @@ import (
 
 func TestUDPInputAndAuthoritativeSnapshot(t *testing.T) {
 	m := fixture()
-	m.Ticks = 690
+	m.Ticks = 23 * tickRate
 	ticket := "00112233445566778899aabbccddeeff"
 	s := &Server{sessions: map[string]*Session{ticket: {Ticket: ticket, MatchID: "test", Slot: 0}}, matches: map[string]*Match{"test": m}}
 	listener, e := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})

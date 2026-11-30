@@ -418,7 +418,7 @@ func (s *Server) RunUDP(ctx context.Context, address string) error {
 	}
 }
 func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
-	t := time.NewTicker(time.Second / 30)
+	t := time.NewTicker(time.Second / tickRate)
 	defer t.Stop()
 	count := 0
 	for {
@@ -436,7 +436,7 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 					s.queuePersistLocked(m, true)
 				}
 			}
-			if count%3 == 0 {
+			if count%2 == 0 {
 				for _, p := range s.sessions {
 					if p.MatchID != id || p.Addr == nil || time.Since(p.LastSeen) > 20*time.Second {
 						continue

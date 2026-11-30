@@ -60,7 +60,7 @@ func (m *Match) updateBot(slot int) {
 		if bestLoot >= 0 && (enemyDist > 12 || lootDist < 2) {
 			l := &m.Loot[bestLoot]
 			m.botMove(p, l.X, l.Z, 1.2)
-			if lootDist < 2 && m.Ticks%12 == 0 {
+			if lootDist < 2 && m.Ticks%botPickupInterval == 0 {
 				p.Buttons = interact
 			}
 			return

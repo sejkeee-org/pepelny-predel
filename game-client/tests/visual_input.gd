@@ -50,5 +50,18 @@ func _run() -> void:
 		push_error("pickup prompt does not show range")
 		quit(1)
 		return
+	game.prediction_ready = false
+	game._reconcile_local_position(Vector3(1, 0, 0), 0)
+	game.predicted_position = Vector3(2, 0, 0)
+	game.sequence = 2
+	game.prediction_sequences[1] = 1
+	game.prediction_positions[1] = Vector3(1.5, 0, 0)
+	game.prediction_sequences[2] = 2
+	game.prediction_positions[2] = Vector3(2, 0, 0)
+	game._reconcile_local_position(Vector3(1.8, 0, 0), 1)
+	if not game.predicted_position.is_equal_approx(Vector3(2.3, 0, 0)) or not game.prediction_positions[2].is_equal_approx(Vector3(2.3, 0, 0)):
+		push_error("server correction was not applied to pending prediction")
+		quit(1)
+		return
 	print("visual input ok")
 	quit(0)
