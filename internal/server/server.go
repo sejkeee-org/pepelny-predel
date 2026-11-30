@@ -23,9 +23,11 @@ import (
 const GameName = "pepelny-predel"
 
 type Config struct {
-	AuthURL, DMURL, InternalToken string
-	PublicUDPPort                 int
-	ResolveAuth, ResolveDM        func(context.Context) (string, error)
+	AuthURL, DMURL, InternalToken  string
+	PublicUDPPort                  int
+	ServerID, InternalURL, UDPHost string
+	Capacity                       int
+	ResolveAuth, ResolveDM         func(context.Context) (string, error)
 }
 type Server struct {
 	cfg          Config
@@ -50,6 +52,7 @@ type Session struct {
 }
 type matchStatus struct {
 	SearchID string  `json:"search_id"`
+	ServerID string  `json:"server_id"`
 	Status   string  `json:"status"`
 	MatchID  string  `json:"match_id"`
 	Players  []int64 `json:"players"`
@@ -432,8 +435,6 @@ func (s *Server) tick(ctx context.Context, conn *net.UDPConn) {
 				if !m.Reported && !m.PersistPending && time.Now().After(m.NextReport) {
 					s.queuePersistLocked(m, true)
 				}
-			} else if m.Ticks > 0 && m.Ticks%150 == 0 {
-				s.queuePersistLocked(m, false)
 			}
 			if count%3 == 0 {
 				for _, p := range s.sessions {

@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,7 +73,7 @@ func (c *control) request(ctx context.Context, method, endpoint, bearer string, 
 	if bearer != "" {
 		req.Header.Set("Authorization", bearer)
 	}
-	if strings.HasPrefix(endpoint, c.serverURL+"/") || strings.Contains(endpoint, "/api/v1/internal/") || strings.Contains(endpoint, "/api/v1/matchmaking/") {
+	if strings.Contains(endpoint, "/internal/") || strings.Contains(endpoint, "/api/v1/matchmaking/") {
 		req.Header.Set("X-Internal-Token", c.token)
 	}
 	resp, err := c.client.Do(req)
@@ -120,8 +118,14 @@ func (c *control) handler() http.Handler {
 		ready := c.gameID > 0
 		c.mu.RUnlock()
 		if ready {
-			status, err := c.request(r.Context(), http.MethodGet, c.serverURL+"/readyz", "", nil, nil)
-			ready = err == nil && status == http.StatusNoContent
+			base, err := c.dmBase(r.Context())
+			if err != nil {
+				ready = false
+			} else {
+				var servers []gameServer
+				status, e := c.request(r.Context(), http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/internal/games/"+strconv.FormatInt(c.gameID, 10)+"/servers", "", nil, &servers)
+				ready = e == nil && status == http.StatusOK && len(servers) > 0
+			}
 		}
 		if !ready {
 			http.Error(w, "game unavailable", http.StatusServiceUnavailable)
@@ -196,7 +200,33 @@ type matchState struct {
 	SearchID string  `json:"search_id"`
 	Status   string  `json:"status"`
 	MatchID  string  `json:"match_id"`
+	ServerID string  `json:"server_id"`
+	Team     int     `json:"team"`
+	Slot     int     `json:"slot"`
 	Players  []int64 `json:"players"`
+}
+
+type gameServer struct {
+	ID          string `json:"id"`
+	InternalURL string `json:"internal_url"`
+	UDPHost     string `json:"udp_host"`
+	UDPPort     int    `json:"udp_port"`
+}
+
+func (c *control) server(ctx context.Context, id string) (gameServer, error) {
+	base, err := c.dmBase(ctx)
+	if err != nil {
+		return gameServer{}, err
+	}
+	var result gameServer
+	code, err := c.request(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/internal/servers/"+url.PathEscape(id), "", nil, &result)
+	if err != nil {
+		return gameServer{}, err
+	}
+	if code != http.StatusOK || result.ID != id || result.InternalURL == "" || result.UDPHost == "" || result.UDPPort <= 0 {
+		return gameServer{}, errors.New("match server unavailable")
+	}
+	return result, nil
 }
 
 func (c *control) createSession(w http.ResponseWriter, r *http.Request) {
@@ -233,57 +263,29 @@ func (c *control) createSession(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "search unavailable"})
 		return
 	}
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		respond(w, http.StatusInternalServerError, map[string]string{"error": "ticket failed"})
-		return
-	}
-	var created struct {
-		Ticket string `json:"ticket"`
-		Status string `json:"status"`
-	}
-	status, err = c.request(ctx, http.MethodPost, c.serverURL+"/internal/session", "",
-		map[string]any{"user_id": userID, "ticket": hex.EncodeToString(random[:]), "search_id": search.SearchID, "class": input.Class}, &created)
-	if err != nil || status != http.StatusOK || created.Ticket == "" {
-		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "match server unavailable"})
-		return
-	}
-	if created.Status != "matched" {
-		created.Status = search.Status
-	}
-	respond(w, http.StatusOK, created)
-}
-
-func (c *control) state(ctx context.Context, ticket string) (sessionState, int, error) {
-	var sess sessionState
-	status, err := c.request(ctx, http.MethodGet, c.serverURL+"/internal/session/"+url.PathEscape(ticket), "", nil, &sess)
-	return sess, status, err
+	_ = userID
+	respond(w, http.StatusOK, map[string]any{"ticket": search.SearchID, "status": search.Status})
 }
 
 func (c *control) status(w http.ResponseWriter, r *http.Request) {
 	ticket := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	sess, code, err := c.state(ctx, ticket)
-	if code == http.StatusNotFound {
+	if len(ticket) != 32 {
 		respond(w, http.StatusUnauthorized, map[string]string{"error": "invalid ticket"})
 		return
 	}
-	if err != nil || code != http.StatusOK {
-		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "match server unavailable"})
-		return
-	}
-	if sess.MatchID != "" {
-		c.matched(w, sess.MatchID, sess.Slot)
-		return
-	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	dmBase, err := c.dmBase(ctx)
 	if err != nil {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "search unavailable"})
 		return
 	}
 	var match matchState
-	code, err = c.request(ctx, http.MethodGet, strings.TrimRight(dmBase, "/")+"/api/v1/matchmaking/"+url.PathEscape(sess.SearchID), "", nil, &match)
+	code, err := c.request(ctx, http.MethodGet, strings.TrimRight(dmBase, "/")+"/api/v1/matchmaking/"+url.PathEscape(ticket), "", nil, &match)
+	if code == http.StatusNotFound {
+		respond(w, http.StatusUnauthorized, map[string]string{"error": "invalid ticket"})
+		return
+	}
 	if err != nil || code != http.StatusOK {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "search unavailable"})
 		return
@@ -292,49 +294,46 @@ func (c *control) status(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusOK, map[string]string{"status": match.Status})
 		return
 	}
-	if len(match.Players) != 16 || match.MatchID == "" {
+	if len(match.Players) != 16 || match.MatchID == "" || match.ServerID == "" || match.Team < 0 || match.Team > 7 || match.Slot < 0 || match.Slot > 1 {
 		respond(w, http.StatusBadGateway, map[string]string{"error": "invalid match"})
 		return
 	}
-	slot := -1
-	for i, id := range match.Players {
-		if id == sess.UserID {
-			slot = i
-			break
-		}
-	}
-	if slot < 0 {
-		respond(w, http.StatusForbidden, map[string]string{"error": "not in match"})
+	server, err := c.server(ctx, match.ServerID)
+	if err != nil {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "match server unavailable"})
 		return
 	}
-	code, err = c.request(ctx, http.MethodPost, c.serverURL+"/internal/match", "",
+	slot := match.Team*2 + match.Slot
+	class, _ := strconv.Atoi(r.URL.Query().Get("class"))
+	if class < 0 || class > 3 {
+		class = 0
+	}
+	code, err = c.request(ctx, http.MethodPost, server.InternalURL+"/internal/session", "",
+		map[string]any{"user_id": match.Players[slot], "ticket": ticket, "search_id": ticket, "class": class}, nil)
+	if err != nil || code != http.StatusOK {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "match server unavailable"})
+		return
+	}
+	code, err = c.request(ctx, http.MethodPost, server.InternalURL+"/internal/match", "",
 		map[string]any{"match_id": match.MatchID, "players": match.Players}, nil)
 	if err != nil || code != http.StatusNoContent {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "match server unavailable"})
 		return
 	}
-	c.matched(w, match.MatchID, slot)
+	c.matched(w, match.MatchID, slot, server)
 }
 
-func (c *control) matched(w http.ResponseWriter, matchID string, slot int) {
+func (c *control) matched(w http.ResponseWriter, matchID string, slot int, server gameServer) {
 	respond(w, http.StatusOK, map[string]any{"status": "matched", "match_id": matchID,
-		"slot": slot, "team": slot / 2, "udp_port": c.udpPort})
+		"slot": slot, "team": slot / 2, "udp_host": server.UDPHost, "udp_port": server.UDPPort})
 }
 
 func (c *control) cancel(w http.ResponseWriter, r *http.Request) {
 	ticket := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	sess, code, err := c.state(ctx, ticket)
-	if err != nil || code != http.StatusOK {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	_, _ = c.request(ctx, http.MethodDelete, c.serverURL+"/internal/session/"+url.PathEscape(ticket), "", nil, nil)
-	if sess.MatchID == "" {
-		if base, err := c.dmBase(ctx); err == nil {
-			_, _ = c.request(ctx, http.MethodDelete, strings.TrimRight(base, "/")+"/api/v1/matchmaking/"+url.PathEscape(sess.SearchID), "", nil, nil)
-		}
+	if base, err := c.dmBase(ctx); err == nil {
+		_, _ = c.request(ctx, http.MethodDelete, strings.TrimRight(base, "/")+"/api/v1/matchmaking/"+url.PathEscape(ticket), "", nil, nil)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

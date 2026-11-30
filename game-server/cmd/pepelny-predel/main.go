@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	dotyes "github.com/sejkeee/dot-yes-framework"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -57,6 +60,35 @@ func run() error {
 		return errors.New("INTERNAL_TOKEN required")
 	}
 	cfg := server.Config{AuthURL: authURL, DMURL: dmURL, InternalToken: token}
+	var serverID [4]byte
+	if _, e = rand.Read(serverID[:]); e != nil {
+		return e
+	}
+	cfg.ServerID = hex.EncodeToString(serverID[:])
+	cfg.UDPHost = os.Getenv("PUBLIC_UDP_HOST")
+	if cfg.UDPHost == "" {
+		cfg.UDPHost = os.Getenv("NODE_IP")
+	}
+	if cfg.UDPHost == "" {
+		cfg.UDPHost = "127.0.0.1"
+	}
+	cfg.Capacity = 4
+	if value := os.Getenv("MATCH_CAPACITY"); value != "" {
+		cfg.Capacity, e = strconv.Atoi(value)
+		if e != nil || cfg.Capacity < 1 || cfg.Capacity > 1000 {
+			return errors.New("invalid MATCH_CAPACITY")
+		}
+	}
+	_, httpPort, splitErr := net.SplitHostPort(httpAddr)
+	if splitErr != nil {
+		return splitErr
+	}
+	internalHost := os.Getenv("DEPLOY_IP")
+	if internalHost == "" {
+		internalHost = "127.0.0.1"
+	}
+	cfg.InternalURL = "http://" + net.JoinHostPort(internalHost, httpPort)
+	cfg.PublicUDPPort = 8091
 	if v := os.Getenv("PUBLIC_UDP_PORT"); v != "" {
 		if _, e = fmt.Sscanf(v, "%d", &cfg.PublicUDPPort); e != nil || cfg.PublicUDPPort < 1 || cfg.PublicUDPPort > 65535 {
 			return errors.New("invalid PUBLIC_UDP_PORT")
@@ -81,10 +113,11 @@ func run() error {
 			attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 			e := game.Register(attempt)
 			if e == nil {
-				e = game.Restore(attempt)
+				e = game.Heartbeat(attempt, false)
 			}
 			cancel()
 			if e == nil {
+				go game.RunHeartbeat(ctx, stop)
 				return
 			}
 			slog.Warn("registration failed", "error", e)
@@ -138,8 +171,9 @@ func run() error {
 			return fmt.Errorf("serve: %w", e)
 		}
 	}
-	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	_ = game.Heartbeat(shutdown, true)
 	if err := game.Flush(shutdown); err != nil {
 		slog.Warn("final match checkpoint failed", "error", err)
 	}

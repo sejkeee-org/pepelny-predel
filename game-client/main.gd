@@ -274,14 +274,14 @@ func _poll_status() -> void:
 	if active_request:
 		return
 	active_request = true
-	var response := await _request("GET", "/api/v1/pepelny-predel/session", "", ["Authorization: Bearer " + ticket])
+	var response := await _request("GET", "/api/v1/pepelny-predel/session?class=" + str(class_field.selected), "", ["Authorization: Bearer " + ticket])
 	if response.get("error","")=="invalid ticket":
 		await _renew_ticket()
 		active_request=false
 		return
 	if response.get("status", "") == "matched":
 		local_slot = int(response.get("slot", 0))
-		var host := server_url.get_slice("://", 1).get_slice(":", 0).get_slice("/", 0)
+		var host := str(response.get("udp_host", server_url.get_slice("://", 1).get_slice(":", 0).get_slice("/", 0)))
 		udp.set_dest_address(host, int(response.get("udp_port", 8091)))
 		match_ready = true
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
@@ -299,6 +299,13 @@ func _renew_ticket() -> void:
 		ticket = str(response["ticket"])
 		network_tick = 0
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
+		if response.get("status","")=="waiting":
+			match_ready=false
+			overlay.visible=true
+			hud.visible=false
+			crosshair.visible=false
+			status_label.text="Поиск нового матча..."
+			Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
 		return
 	if response.get("error","")=="authentication failed":
 		match_ready=false

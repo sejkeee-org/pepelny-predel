@@ -17,7 +17,7 @@ metadata:
   name: pepelny-predel-udp
   namespace: dot-yes
 spec:
-  type: NodePort
+  type: ClusterIP
   selector:
     app: pepelny-predel-match
   ports:
@@ -25,4 +25,3 @@ spec:
       protocol: UDP
       port: 8091
       targetPort: game
-      nodePort: 30091

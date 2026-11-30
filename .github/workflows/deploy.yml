@@ -101,9 +101,9 @@ jobs:
       - name: Deploy game-server
         if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-server'
         run: |
+          kubectl apply -n "$NAMESPACE" -f k8s/match-services.yaml
           sed "s#image: sejkeee/pepelny-predel:latest#image: sejkeee/pepelny-predel:$TAG#" k8s/deployment.yaml | kubectl apply -n "$NAMESPACE" -f -
           kubectl rollout status -n "$NAMESPACE" deployment/pepelny-predel-match --timeout=300s
-          kubectl apply -n "$NAMESPACE" -f k8s/match-services.yaml
       - name: Deploy game-control
         if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-control'
         run: |

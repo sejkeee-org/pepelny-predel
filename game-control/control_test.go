@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,9 +31,11 @@ func TestControlCreatesMatchOnDedicatedServer(t *testing.T) {
 		case "/api/v1/internal/games/pepelny-predel":
 			_, _ = w.Write([]byte(`{"id":42}`))
 		case "/api/v1/games/42/matchmaking/search":
-			_, _ = w.Write([]byte(`{"search_id":"search-1","status":"waiting"}`))
-		case "/api/v1/matchmaking/search-1":
-			_, _ = w.Write([]byte(`{"status":"matched","match_id":"match-1","players":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}`))
+			_, _ = w.Write([]byte(`{"search_id":"0123456789abcdef0123456789abcdef","status":"waiting"}`))
+		case "/api/v1/matchmaking/0123456789abcdef0123456789abcdef":
+			_, _ = w.Write([]byte(`{"status":"matched","match_id":"match-1","server_id":"abcd1234","team":0,"slot":0,"players":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}`))
+		case "/api/v1/internal/servers/abcd1234":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"id":"abcd1234","internal_url":%q,"udp_host":"127.0.0.1","udp_port":30091}`, matchHTTP.URL)))
 		default:
 			http.NotFound(w, r)
 		}
@@ -55,14 +58,14 @@ func TestControlCreatesMatchOnDedicatedServer(t *testing.T) {
 	var session struct {
 		Ticket string `json:"ticket"`
 	}
-	if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || len(session.Ticket) != 32 {
+	if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || session.Ticket != "0123456789abcdef0123456789abcdef" {
 		t.Fatalf("ticket: %q, %v", session.Ticket, err)
 	}
-	request = httptest.NewRequest(http.MethodGet, "/api/v1/pepelny-predel/session", nil)
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/pepelny-predel/session?class=2", nil)
 	request.Header.Set("Authorization", "Bearer "+session.Ticket)
 	matched := httptest.NewRecorder()
 	control.handler().ServeHTTP(matched, request)
-	if matched.Code != http.StatusOK || !bytes.Contains(matched.Body.Bytes(), []byte(`"match_id":"match-1"`)) {
+	if matched.Code != http.StatusOK || !bytes.Contains(matched.Body.Bytes(), []byte(`"match_id":"match-1"`)) || !bytes.Contains(matched.Body.Bytes(), []byte(`"udp_host":"127.0.0.1"`)) {
 		t.Fatalf("status: %d %s", matched.Code, matched.Body.String())
 	}
 	internal := httptest.NewRequest(http.MethodGet, "/internal/session/"+session.Ticket, nil)

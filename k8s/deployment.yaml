@@ -4,10 +4,13 @@ metadata:
   name: pepelny-predel-match
   namespace: dot-yes
 spec:
-  # A match lives in process memory. Keep one authoritative replica.
-  replicas: 1
+  # One replica per game node; each replica owns its assigned matches.
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app: pepelny-predel-match
@@ -31,6 +34,7 @@ spec:
               containerPort: 8090
             - name: game
               containerPort: 8091
+              hostPort: 30091
               protocol: UDP
           env:
             - name: CONFIG_PATH
@@ -45,6 +49,10 @@ spec:
               value: "8090"
             - name: PUBLIC_UDP_PORT
               value: "30091"
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             - name: INTERNAL_TOKEN
               valueFrom:
                 secretKeyRef:

@@ -25,6 +25,7 @@ type storedMatch struct {
 }
 type persistTask struct {
 	ID         string
+	ServerID   string
 	GameID     int64
 	Players    []int64
 	Tick       int64
@@ -111,7 +112,7 @@ func (s *Server) makeTaskLocked(m *Match, finish bool) (persistTask, error) {
 	if err != nil {
 		return persistTask{}, err
 	}
-	task := persistTask{ID: m.ID, GameID: s.gameID, Players: append([]int64(nil), m.UserIDs[:]...), Tick: int64(m.Ticks), State: state, Finished: finish, Draw: m.Draw, Match: m}
+	task := persistTask{ID: m.ID, ServerID: s.cfg.ServerID, GameID: s.gameID, Players: append([]int64(nil), m.UserIDs[:]...), Tick: int64(m.Ticks), State: state, Finished: finish, Draw: m.Draw, Match: m}
 	if finish && !m.Draw {
 		winner := m.Winner
 		task.WinnerTeam = &winner
@@ -143,12 +144,13 @@ func (s *Server) saveTask(ctx context.Context, task persistTask) error {
 	}
 	body := struct {
 		GameID     int64           `json:"game_id"`
+		ServerID   string          `json:"server_id,omitempty"`
 		Players    []int64         `json:"players"`
 		StateTick  int64           `json:"state_tick"`
 		State      json.RawMessage `json:"state"`
 		WinnerTeam *int            `json:"winner_team,omitempty"`
 		Draw       bool            `json:"draw"`
-	}{task.GameID, task.Players, task.Tick, task.State, task.WinnerTeam, task.Draw}
+	}{task.GameID, task.ServerID, task.Players, task.Tick, task.State, task.WinnerTeam, task.Draw}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -196,6 +198,9 @@ func (s *Server) Flush(ctx context.Context) error {
 	s.mu.Lock()
 	tasks := make([]persistTask, 0, len(s.matches))
 	for _, m := range s.matches {
+		if !m.Done() {
+			continue
+		}
 		task, err := s.makeTaskLocked(m, m.Done())
 		if err != nil {
 			s.mu.Unlock()
