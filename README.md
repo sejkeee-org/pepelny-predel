@@ -53,6 +53,8 @@ docker build --build-context dot-yes-framework=../../dot-yes-framework -f game-c
 
 Для нативных архивов установите официальные export templates Godot 4.7.2, затем выполните `godot --headless --path game-client --export-release Linux`, `Windows Desktop` и `macOS`. Workflow публикует game-server и game-control при push в `master`; клиентские релизы собираются отдельно.
 
+Перед выпуском клиента проверьте плавность в настоящем окне Godot: `godot --path game-client --rendering-driver opengl3 --script res://tests/live_smooth.gd`. Тест создаёт гостевой матч с ботами на адресе из `--server`, десять секунд бежит вперёд и проверяет время кадров, направление движения, рывки камеры и доступность показателей потерь UDP. На macOS с Godot.app используйте `/Applications/Godot.app/Contents/MacOS/Godot` вместо `godot`. Проверка требует работающих API и сервера матча.
+
 В Kubernetes сначала примените `k8s/match-services.yaml`, затем `k8s/deployment.yaml` и дождитесь `deployment/pepelny-predel-match`. После этого примените `k8s/control.yaml` и `k8s/control-service.yaml`. Каждый игровой pod занимает UDP hostPort 30091 на отдельном узле с меткой `dot-yes/game=true`. Для двух реплик нужны два таких узла с доступным извне UDP-портом. Workflow делает шаги по порядку; `workflow_dispatch` позволяет обновить компоненты отдельно.
 
 ## Границы прототипа

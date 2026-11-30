@@ -54,7 +54,7 @@ func run_test() -> void:
 	packet[30] = 239
 	packet[44] = 108
 	scene._read_snapshot(packet)
-	if scene.down_loss_percent != 40 or scene.up_loss_percent != 17:
+	if scene.down_loss_percent != 33 or scene.up_loss_percent != 17:
 		push_error("UDP loss counters are incorrect: down=%d up=%d" % [scene.down_loss_percent, scene.up_loss_percent])
 		quit(1)
 		return
@@ -69,4 +69,15 @@ func run_test() -> void:
 			quit(1)
 			return
 		previous_x = next_x
+	var frames_before: int = scene.remote_frame_ticks.size()
+	var batch: Array[PackedByteArray] = []
+	for low_byte in [216, 212, 214]:
+		var queued: PackedByteArray = packet.duplicate()
+		queued[1] = low_byte
+		batch.append(queued)
+	scene._read_latest_snapshot(batch)
+	if scene.network_tick != 3032 or scene.remote_frame_ticks.size() != frames_before + 1 or scene.down_loss_percent != 22:
+		push_error("delayed UDP burst applied more than one correction or counted received packets as lost")
+		quit(1)
+		return
 	quit(0)

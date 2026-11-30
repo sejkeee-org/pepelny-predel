@@ -13,6 +13,7 @@ var server_url := "https://games.sejkeee.tech"
 var access := ""
 var ticket := ""
 var udp := PacketPeerUDP.new()
+var packet_batch: Array[PackedByteArray] = []
 var match_ready := false
 var local_slot := 0
 var sequence := 0
@@ -106,7 +107,7 @@ var spell_light_life := 0.0
 var sent_times := PackedFloat64Array()
 var last_ack := -1
 var ping_ms := -1
-var down_loss_samples: Array[Vector3i] = []
+var down_snapshot_times := {}
 var up_loss_samples: Array[Vector3i] = []
 var input_loss_cursor := -1
 var last_input_ack := -1
@@ -114,6 +115,7 @@ var last_input_ack_time := 0
 var down_loss_percent := -1
 var up_loss_percent := -1
 var interact_until := 0.0
+var movement_frame_delta := 0.0
 
 func _ready() -> void:
 	Engine.max_fps = 60
@@ -136,8 +138,35 @@ func _ready() -> void:
 	_load_settings()
 	_build_world()
 	_build_ui()
+	call_deferred("_warm_spell_fx")
 	set_process(true)
 	set_physics_process(true)
+
+func _warm_spell_fx() -> void:
+	var splash := CanvasLayer.new()
+	splash.layer = 100
+	add_child(splash)
+	var backdrop := ColorRect.new()
+	backdrop.color = Color("111419")
+	backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	splash.add_child(backdrop)
+	var logo := TextureRect.new()
+	logo.texture = load("res://logo.png")
+	logo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	logo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	logo.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	logo.custom_minimum_size = Vector2(420, 210)
+	logo.position = Vector2(-210, -105)
+	splash.add_child(logo)
+	for effect in spell_fx:
+		effect.visible = true
+		for piece in effect.get_children():
+			piece.visible = true
+	for frame in 8:
+		await get_tree().process_frame
+	for effect in spell_fx:
+		effect.visible = false
+	splash.queue_free()
 
 func _load_settings() -> void:
 	if not FileAccess.file_exists(SETTINGS_FILE):
@@ -213,9 +242,6 @@ func _glow_material(color: Color) -> StandardMaterial3D:
 	var material := StandardMaterial3D.new()
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	material.albedo_color = color
-	material.emission_enabled = true
-	material.emission = color
-	material.emission_energy_multiplier = 1.5
 	return material
 
 func _build_spell_fx() -> void:
@@ -258,7 +284,7 @@ func _build_spell_fx() -> void:
 func _set_spell_segment(effect: Node3D, index: int, start: Vector3, end: Vector3, width: float) -> void:
 	var segment := effect.get_child(index) as MeshInstance3D
 	segment.visible = true
-	(segment.mesh as BoxMesh).size = Vector3(width, width, start.distance_to(end))
+	segment.scale = Vector3(width / 0.16, width / 0.16, start.distance_to(end))
 	segment.position = (start + end) * 0.5
 	segment.look_at(effect.to_global(end), Vector3.UP)
 
@@ -1150,7 +1176,7 @@ func _update_local_movement(delta: float) -> void:
 			if Input.is_key_pressed(region_keys[index]):
 				selected_region = index
 				region_chosen = true
-	var speed := 0.0 if landing_seconds > 0 or local_state == 2 else 1.2 if local_state == 1 else 8.0 if Input.is_key_pressed(KEY_SHIFT) else 5.5
+	var speed := _local_speed()
 	if prediction_ready:
 		var next_x: float = clampf(predicted_position.x + direction.x * speed * delta, -238.0, 238.0)
 		if not _obstacle_at(Vector3(next_x, 0, predicted_position.z)):
@@ -1158,6 +1184,9 @@ func _update_local_movement(delta: float) -> void:
 		var next_z: float = clampf(predicted_position.z + direction.y * speed * delta, -238.0, 238.0)
 		if not _obstacle_at(Vector3(predicted_position.x, 0, next_z)):
 			predicted_position.z = next_z
+
+func _local_speed() -> float:
+	return 0.0 if landing_seconds > 0 or local_state == 2 else 1.2 if local_state == 1 else 8.0 if Input.is_key_pressed(KEY_SHIFT) else 5.5
 
 func _obstacle_at(point: Vector3) -> bool:
 	for pillar in obstacle_points:
@@ -1258,6 +1287,7 @@ func _pickup_hint() -> String:
 	return "УДЕРЖИВАЙТЕ F — подобрать " + _loot_name(loot_kinds[nearest], loot_values[nearest])
 
 func _process(delta: float) -> void:
+	movement_frame_delta = delta
 	spell_fx_cooldown = maxf(0.0, spell_fx_cooldown - delta)
 	_update_spell_fx(delta)
 	_update_cast_animations(delta)
@@ -1268,8 +1298,11 @@ func _process(delta: float) -> void:
 			_poll_status()
 	if not match_ready:
 		return
+	packet_batch.clear()
 	while udp.get_available_packet_count() > 0:
-		_read_snapshot(udp.get_packet())
+		packet_batch.append(udp.get_packet())
+	if not packet_batch.is_empty():
+		_read_latest_snapshot(packet_batch)
 	if float(Time.get_ticks_msec()) / 1000.0 - last_snapshot_time > 3.0:
 		_resume_match()
 	_update_local_movement(delta)
@@ -1313,6 +1346,20 @@ func _process(delta: float) -> void:
 			mana_labels[school].text = "%s%s  %d" % ["◆ " if school == selected_school else "", SCHOOL_NAMES[school], current_mana[school]]
 		hud.text = result_message if not result_message.is_empty() else "Q  %s  %.1f с       E  %s  %.1f с       ТУМАН  %.0f м\nWASD движение   ·   ЛКМ удар   ·   F подобрать/поднять   ·   3–6 школа   ·   G передать ману" % [a, current_cool[0], b, current_cool[1], fog_radius]
 
+func _read_latest_snapshot(packets: Array[PackedByteArray]) -> void:
+	var newest_packet := PackedByteArray()
+	var newest_tick := network_tick
+	for packet in packets:
+		if packet.size() < 229 or packet[0] != 2:
+			continue
+		_record_snapshot_arrival(packet)
+		var packet_tick: int = packet[1] | packet[2] << 8 | packet[3] << 16 | packet[4] << 24
+		if packet_tick > newest_tick:
+			newest_tick = packet_tick
+			newest_packet = packet
+	if not newest_packet.is_empty():
+		_read_snapshot(newest_packet, true)
+
 func _position_camera(center: Vector3, aiming: bool) -> void:
 	var distance := 3.0 if aiming else 5.0
 	var shoulder := Vector3(-sin(yaw), 0, cos(yaw)) * 0.8
@@ -1321,9 +1368,11 @@ func _position_camera(center: Vector3, aiming: bool) -> void:
 	var look_direction := Vector3(cos(yaw) * cos(pitch), sin(pitch), sin(yaw) * cos(pitch))
 	camera.look_at(camera.position + look_direction)
 
-func _read_snapshot(packet: PackedByteArray) -> void:
+func _read_snapshot(packet: PackedByteArray, arrival_recorded: bool = false) -> void:
 	if packet.size() < 229 or packet[0] != 2:
 		return
+	if not arrival_recorded:
+		_record_snapshot_arrival(packet)
 	var reader := StreamPeerBuffer.new()
 	reader.big_endian = false
 	reader.data_array = packet
@@ -1331,14 +1380,9 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	var tick := reader.get_u32()
 	if tick <= network_tick:
 		return
-	var previous_tick := network_tick
 	network_tick = tick
 	var received_at := Time.get_ticks_msec()
 	last_snapshot_time = float(received_at) / 1000.0
-	if previous_tick > 0:
-		var missing_snapshots := maxi(0, int((tick - previous_tick) / 2.0) - 1)
-		_record_loss_sample(down_loss_samples, received_at, missing_snapshots, missing_snapshots + 1)
-		down_loss_percent = _loss_percent(down_loss_samples, received_at)
 	var ack := reader.get_u16()
 	if ack != last_ack and sent_times[ack] > 0.0:
 		var sample := (float(Time.get_ticks_usec()) / 1000000.0 - sent_times[ack]) * 1000.0
@@ -1479,6 +1523,13 @@ func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
 	if error <= 0.35:
 		return
 	var applied := correction * (minf(error - 0.35, 0.18) / error)
+	var direction := _movement_direction()
+	if not direction.is_zero_approx():
+		var forward := Vector3(direction.x, 0.0, direction.y)
+		var opposing := -applied.dot(forward)
+		var limit := _local_speed() * movement_frame_delta * 0.35
+		if opposing > limit and opposing > 0.0:
+			applied *= limit / opposing
 	predicted_position += applied
 	var pending := (sequence - ack + 65536) % 65536
 	for offset in range(1, mini(pending, 255) + 1):
@@ -1523,13 +1574,29 @@ func _render_remote_players(delta: float) -> void:
 		players[slot].rotation.y = lerp_angle(remote_frame_angles[left][slot], remote_frame_angles[right][slot], blend)
 
 func _reset_packet_loss() -> void:
-	down_loss_samples.clear()
+	down_snapshot_times.clear()
 	up_loss_samples.clear()
 	input_loss_cursor = -1
 	last_input_ack = -1
 	last_input_ack_time = 0
 	down_loss_percent = -1
 	up_loss_percent = -1
+
+func _record_snapshot_arrival(packet: PackedByteArray) -> void:
+	var tick: int = packet[1] | packet[2] << 8 | packet[3] << 16 | packet[4] << 24
+	var received_at := Time.get_ticks_msec()
+	down_snapshot_times[tick] = received_at
+	var first_tick := tick
+	var last_tick := tick
+	for seen_tick in down_snapshot_times.keys():
+		if received_at - int(down_snapshot_times[seen_tick]) > 5000:
+			down_snapshot_times.erase(seen_tick)
+		else:
+			first_tick = mini(first_tick, int(seen_tick))
+			last_tick = maxi(last_tick, int(seen_tick))
+	if down_snapshot_times.size() >= 2:
+		var expected := int((last_tick - first_tick) / 2.0) + 1
+		down_loss_percent = roundi(100.0 * float(maxi(0, expected - down_snapshot_times.size())) / float(expected))
 
 func _record_loss_sample(samples: Array[Vector3i], received_at: int, missing: int, total: int) -> void:
 	samples.append(Vector3i(received_at, missing, total))
