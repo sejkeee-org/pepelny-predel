@@ -20,8 +20,31 @@ env:
   TAG: sha-${{ github.sha }}-${{ github.run_id }}
   IMAGE_PLATFORM: ${{ vars.IMAGE_PLATFORM || 'linux/amd64' }}
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      server: ${{ steps.detect.outputs.server }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect game-server changes
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != push || "$BEFORE" =~ ^0+$ ]]; then
+            echo 'server=true' >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -Eq '^(game-server/|internal/|go\.(mod|sum)$|k8s/(deployment|match-services)\.yaml$)'; then
+            echo 'server=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'server=false' >> "$GITHUB_OUTPUT"
+          fi
   build-server:
-    if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-server'
+    needs: changes
+    if: (github.event_name == 'push' && needs.changes.outputs.server == 'true') || inputs.component == 'all' || inputs.component == 'game-server'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +107,7 @@ jobs:
             --push .
   deploy:
     if: always() && (needs.build-server.result == 'success' || needs.build-server.result == 'skipped') && (needs.build-control.result == 'success' || needs.build-control.result == 'skipped')
-    needs: [build-server, build-control]
+    needs: [changes, build-server, build-control]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -98,8 +121,10 @@ jobs:
           chmod 600 "$HOME/.kube/config"
       - name: Check Kubernetes API
         run: kubectl get --raw=/readyz
+      - name: Protect active game servers
+        run: kubectl apply -n "$NAMESPACE" -f k8s/pdb.yaml
       - name: Deploy game-server
-        if: github.event_name == 'push' || inputs.component == 'all' || inputs.component == 'game-server'
+        if: (github.event_name == 'push' && needs.changes.outputs.server == 'true') || inputs.component == 'all' || inputs.component == 'game-server'
         run: |
           kubectl apply -n "$NAMESPACE" -f k8s/match-services.yaml
           sed "s#image: sejkeee/pepelny-predel:latest#image: sejkeee/pepelny-predel:$TAG#" k8s/deployment.yaml | kubectl apply -n "$NAMESPACE" -f -

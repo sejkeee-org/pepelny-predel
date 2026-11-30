@@ -1,0 +1,10 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pepelny-predel-match
+  namespace: dot-yes
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: pepelny-predel-match
