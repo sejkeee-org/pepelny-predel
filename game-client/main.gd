@@ -5,6 +5,8 @@ const CLASSES := ["Пиромант", "Криомант", "Громовик", "�
 const SPELLS := ["Огненный плевок", "Кольцо жара", "Ледяное копьё", "Ледяная стена", "Громовой клин", "Ветровой толчок", "Теневая метка", "Призрачный шаг"]
 const SCHOOL_COLORS := [Color("e77744"), Color("9edbe8"), Color("efc879"), Color("8d80c7")]
 const GUEST_FILE := "user://bot_guest.json"
+const SETTINGS_FILE := "user://settings.json"
+const SCHOOL_NAMES := ["ПЛАМЯ", "ИНЕЙ", "ГРОМ", "ТЕНЬ"]
 var server_url := "https://games.sejkeee.tech"
 var access := ""
 var ticket := ""
@@ -20,6 +22,7 @@ var network_tick := 0
 var last_snapshot_time := 0.0
 var players: Array[Node3D] = []
 var targets: Array[Vector3] = []
+var player_hp_cache: Array[int] = []
 var camera: Camera3D
 var fog_mesh: ImmediateMesh
 var overlay: PanelContainer
@@ -58,15 +61,48 @@ var active_request := false
 var bot_match := false
 var menu_button: Button
 var ember_lights: Array[OmniLight3D] = []
+var invert_mouse_x := false
+var invert_mouse_y := false
+var mouse_sensitivity := 0.003
+var mana_labels: Array[Label] = []
+var spell_fx: Array[Node3D] = []
+var spell_fx_life: Array[float] = []
+var next_spell_fx := 0
+var spell_fx_cooldown := 0.0
+var spell_light: OmniLight3D
+var spell_light_life := 0.0
 
 func _ready() -> void:
+	Engine.max_fps = 60
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--server="):
 			server_url = arg.trim_prefix("--server=").trim_suffix("/")
+	_load_settings()
 	_build_world()
 	_build_ui()
 	set_process(true)
 	set_physics_process(true)
+
+func _load_settings() -> void:
+	if not FileAccess.file_exists(SETTINGS_FILE):
+		return
+	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(SETTINGS_FILE))
+	if data is Dictionary:
+		invert_mouse_x = bool(data.get("invert_mouse_x", false))
+		invert_mouse_y = bool(data.get("invert_mouse_y", false))
+
+func _save_settings() -> void:
+	var file := FileAccess.open(SETTINGS_FILE, FileAccess.WRITE)
+	if file != null:
+		file.store_string(JSON.stringify({"invert_mouse_x": invert_mouse_x, "invert_mouse_y": invert_mouse_y}))
+
+func _set_invert_mouse_x(value: bool) -> void:
+	invert_mouse_x = value
+	_save_settings()
+
+func _set_invert_mouse_y(value: bool) -> void:
+	invert_mouse_y = value
+	_save_settings()
 
 func _mesh_box(size: Vector3, color: Color) -> MeshInstance3D:
 	var mesh := BoxMesh.new()
@@ -94,6 +130,11 @@ func _mesh_column(radius: float, height: float, color: Color, sides: int = 6) ->
 	piece.mesh = mesh
 	return piece
 
+func _mesh_cone(radius: float, height: float, color: Color, sides: int = 6) -> MeshInstance3D:
+	var piece := _mesh_column(radius, height, color, sides)
+	(piece.mesh as CylinderMesh).top_radius = 0.06
+	return piece
+
 func _mesh_gem(radius: float, color: Color, glow: bool = false) -> MeshInstance3D:
 	var mesh := SphereMesh.new()
 	mesh.radius = radius
@@ -111,6 +152,116 @@ func _mesh_gem(radius: float, color: Color, glow: bool = false) -> MeshInstance3
 	var piece := MeshInstance3D.new()
 	piece.mesh = mesh
 	return piece
+
+func _glow_material(color: Color) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.albedo_color = color
+	material.emission_enabled = true
+	material.emission = color
+	material.emission_energy_multiplier = 1.5
+	return material
+
+func _build_spell_fx() -> void:
+	for index in 16:
+		var effect := Node3D.new()
+		for piece_index in 3:
+			var segment := _mesh_box(Vector3(0.16, 0.16, 1.0), SCHOOL_COLORS[0])
+			segment.mesh.material = _glow_material(SCHOOL_COLORS[0])
+			effect.add_child(segment)
+		var burst := _mesh_gem(0.55, SCHOOL_COLORS[0], true)
+		effect.add_child(burst)
+		var circle_mesh := TorusMesh.new()
+		circle_mesh.inner_radius = 0.62
+		circle_mesh.outer_radius = 0.73
+		circle_mesh.rings = 5
+		circle_mesh.ring_segments = 16
+		circle_mesh.material = _glow_material(SCHOOL_COLORS[0])
+		var circle := MeshInstance3D.new()
+		circle.mesh = circle_mesh
+		circle.position.y = -1.25
+		effect.add_child(circle)
+		effect.visible = false
+		add_child(effect)
+		spell_fx.append(effect)
+		spell_fx_life.append(0.0)
+	spell_light = OmniLight3D.new()
+	spell_light.omni_range = 11.0
+	spell_light.light_energy = 1.4
+	spell_light.shadow_enabled = false
+	spell_light.visible = false
+	add_child(spell_light)
+
+func _spawn_spell_fx(school: int) -> void:
+	var index := next_spell_fx
+	next_spell_fx = (next_spell_fx + 1) % spell_fx.size()
+	var effect := spell_fx[index]
+	var color: Color = SCHOOL_COLORS[school]
+	var distance := 12.0
+	var direction := Vector3(cos(yaw), 0, sin(yaw))
+	var side := Vector3(-direction.z, 0, direction.x)
+	effect.position = players[local_slot].position + Vector3(0, 1.45, 0)
+	var previous := Vector3.ZERO
+	for segment_index in 3:
+		var next := direction * distance * float(segment_index + 1) / 3.0
+		if segment_index < 2:
+			next += side * randf_range(-0.45, 0.45) + Vector3(0, randf_range(-0.3, 0.45), 0)
+		var segment := effect.get_child(segment_index) as MeshInstance3D
+		segment.visible = true
+		(segment.mesh as BoxMesh).size = Vector3(0.28 if school == 0 else 0.18, 0.28 if school == 0 else 0.18, previous.distance_to(next))
+		segment.position = (previous + next) * 0.5
+		segment.look_at(effect.to_global(next), Vector3.UP)
+		(segment.mesh.material as StandardMaterial3D).albedo_color = color
+		(segment.mesh.material as StandardMaterial3D).emission = color
+		previous = next
+	var burst := effect.get_child(3) as MeshInstance3D
+	burst.position = previous
+	(burst.mesh.material as StandardMaterial3D).albedo_color = color
+	(burst.mesh.material as StandardMaterial3D).emission = color
+	var circle := effect.get_child(4) as MeshInstance3D
+	circle.visible = true
+	(circle.mesh.material as StandardMaterial3D).albedo_color = color
+	(circle.mesh.material as StandardMaterial3D).emission = color
+	effect.scale = Vector3.ONE
+	effect.visible = true
+	spell_fx_life[index] = 0.22
+	spell_light.position = effect.position + direction * 7.0
+	spell_light.light_color = color
+	spell_light.visible = true
+	spell_light_life = 0.22
+
+func _spawn_hit_fx(at: Vector3) -> void:
+	var index := next_spell_fx
+	next_spell_fx = (next_spell_fx + 1) % spell_fx.size()
+	var effect := spell_fx[index]
+	effect.position = at + Vector3(0, 1.5, 0)
+	for segment_index in 3:
+		effect.get_child(segment_index).visible = false
+	effect.get_child(4).visible = false
+	var burst := effect.get_child(3) as MeshInstance3D
+	burst.position = Vector3.ZERO
+	(burst.mesh.material as StandardMaterial3D).albedo_color = Color("f2b06b")
+	(burst.mesh.material as StandardMaterial3D).emission = Color("f2b06b")
+	effect.scale = Vector3.ONE
+	effect.visible = true
+	spell_fx_life[index] = 0.22
+	spell_light.position = effect.position
+	spell_light.light_color = Color("f2b06b")
+	spell_light.visible = true
+	spell_light_life = 0.22
+
+func _update_spell_fx(delta: float) -> void:
+	spell_light_life -= delta
+	if spell_light_life <= 0.0:
+		spell_light.visible = false
+	for index in spell_fx.size():
+		if spell_fx_life[index] <= 0.0:
+			continue
+		spell_fx_life[index] -= delta
+		if spell_fx_life[index] <= 0.0:
+			spell_fx[index].visible = false
+		else:
+			spell_fx[index].scale = Vector3.ONE * clampf(spell_fx_life[index] / 0.22, 0.05, 1.0)
 
 func _add_tree(at: Vector3) -> void:
 	var trunk := _mesh_column(1.2, 7, Color("584a43"), 5)
@@ -172,6 +323,18 @@ func _bar_style(color: Color) -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
 	style.bg_color = color
 	style.set_corner_radius_all(3)
+	return style
+
+func _rune_style(color: Color) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color("1b2930")
+	style.border_color = color
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(5)
+	style.content_margin_left = 8
+	style.content_margin_right = 8
+	style.content_margin_top = 4
+	style.content_margin_bottom = 4
 	return style
 
 func _update_fog_ring() -> void:
@@ -276,25 +439,49 @@ func _build_world() -> void:
 		add_child(distant)
 	for i in PLAYERS:
 		var character := Node3D.new()
-		var body := _mesh_column(0.62, 1.7, Color.from_hsv(float(i / 2) / 8.0, 0.55, 0.85), 6)
-		body.position.y = 0.9
+		var robe_color := Color.from_hsv(float(i / 2) / 8.0, 0.52, 0.74)
+		var body := _mesh_column(0.8, 1.5, robe_color, 7)
+		(body.mesh as CylinderMesh).top_radius = 0.48
+		body.position.y = 0.78
 		character.add_child(body)
-		var head := _mesh_gem(0.42, Color("c8b9a1"))
-		head.position.y = 2.0
-		character.add_child(head)
-		var shoulders := _mesh_column(0.79, 0.25, Color("373d41"), 6)
-		shoulders.position.y = 1.52
-		character.add_child(shoulders)
+		var cape := _mesh_column(0.73, 1.35, Color("302d3a"), 5)
+		(cape.mesh as CylinderMesh).top_radius = 0.28
+		cape.position = Vector3(-0.32, 0.84, 0)
+		character.add_child(cape)
+		var belt := _mesh_column(0.55, 0.17, Color("3b3331"), 7)
+		belt.position.y = 1.08
+		character.add_child(belt)
+		var hood := _mesh_cone(0.56, 0.85, robe_color, 7)
+		hood.position = Vector3(0, 2.04, 0)
+		(hood.mesh as PrimitiveMesh).material = (body.mesh as PrimitiveMesh).material
+		character.add_child(hood)
+		var face := _mesh_gem(0.31, Color("211f28"))
+		face.position = Vector3(0.31, 1.87, 0)
+		face.visibility_range_end = 55.0
+		character.add_child(face)
+		for side in [-1, 1]:
+			var sleeve := _mesh_column(0.24, 0.78, robe_color.darkened(0.12), 5)
+			sleeve.position = Vector3(0.03, 1.28, float(side) * 0.64)
+			sleeve.rotation.x = float(side) * 0.25
+			sleeve.visibility_range_end = 45.0
+			character.add_child(sleeve)
+			var eye := _mesh_gem(0.055, SCHOOL_COLORS[i % 4], true)
+			eye.position = Vector3(0.60, 1.9, float(side) * 0.13)
+			eye.visibility_range_end = 32.0
+			character.add_child(eye)
 		var staff := _mesh_column(0.075, 2.2, Color("5a4944"), 5)
-		staff.position = Vector3(0.8, 1.1, 0.05)
+		staff.position = Vector3(0.17, 1.1, 0.95)
+		staff.visibility_range_end = 60.0
 		character.add_child(staff)
-		var focus := _mesh_gem(0.18, SCHOOL_COLORS[i % 4], true)
-		focus.position = Vector3(0.8, 2.27, 0.05)
+		var focus := _mesh_gem(0.22, SCHOOL_COLORS[i % 4], true)
+		focus.position = Vector3(0.17, 2.25, 0.95)
+		focus.visibility_range_end = 60.0
 		character.add_child(focus)
 		character.visible = false
 		add_child(character)
 		players.append(character)
 		targets.append(Vector3.ZERO)
+		player_hp_cache.append(-1)
 	for i in 16:
 		var loot := Node3D.new()
 		var crystal := _mesh_gem(0.54, Color("d8754a"), true)
@@ -305,16 +492,30 @@ func _build_world() -> void:
 		loot_nodes.append(loot)
 	for i in 8:
 		var wall := Node3D.new()
-		var ice := _mesh_box(Vector3(4, 2.8, 0.35), Color("a4d8e8"))
-		ice.position.y = 1.4
-		wall.add_child(ice)
+		for shard_index in 3:
+			var ice := _mesh_cone(0.72, 2.8 + float(shard_index % 2) * 0.7, Color("87c9db").lightened(float(shard_index) * 0.08), 5)
+			ice.position = Vector3(float(shard_index - 1) * 1.3, 1.4, 0)
+			wall.add_child(ice)
 		wall.visible = false
 		add_child(wall)
 		wall_nodes.append(wall)
 		var zone := Node3D.new()
-		var danger := _mesh_box(Vector3(6, 0.08, 6), Color("e77744"))
-		danger.position.y = 0.06
-		zone.add_child(danger)
+		var circle_mesh := TorusMesh.new()
+		circle_mesh.inner_radius = 2.75
+		circle_mesh.outer_radius = 3.0
+		circle_mesh.rings = 6
+		circle_mesh.ring_segments = 24
+		circle_mesh.material = _glow_material(Color("ee7647"))
+		var circle := MeshInstance3D.new()
+		circle.mesh = circle_mesh
+		circle.position.y = 0.13
+		zone.add_child(circle)
+		for flame_index in 5:
+			var flame := _mesh_cone(0.42, 1.2 + float(flame_index % 3) * 0.45, Color("ef8c4c"), 5)
+			flame.mesh.material = _glow_material(Color("ef8c4c"))
+			var angle := TAU * float(flame_index) / 5.0
+			flame.position = Vector3(cos(angle) * 2.15, 0.65, sin(angle) * 2.15)
+			zone.add_child(flame)
 		zone.visible = false
 		add_child(zone)
 		zone_nodes.append(zone)
@@ -330,6 +531,7 @@ func _build_world() -> void:
 	camera.position = Vector3(47, 28, 47)
 	add_child(camera)
 	camera.look_at(Vector3(0, 1, 0))
+	_build_spell_fx()
 
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
@@ -338,9 +540,9 @@ func _build_ui() -> void:
 	overlay.set_anchors_preset(Control.PRESET_CENTER)
 	overlay.offset_left = -490
 	overlay.offset_right = -30
-	overlay.offset_top = -285
-	overlay.offset_bottom = 285
-	overlay.custom_minimum_size = Vector2(460, 570)
+	overlay.offset_top = -310
+	overlay.offset_bottom = 310
+	overlay.custom_minimum_size = Vector2(460, 620)
 	overlay.add_theme_stylebox_override("panel", _panel_style(Color(0.055, 0.095, 0.12, 0.95), Color("cba473"), 12))
 	layer.add_child(overlay)
 	var content := VBoxContainer.new()
@@ -393,6 +595,22 @@ func _build_ui() -> void:
 	_style_button(register)
 	register.pressed.connect(_register)
 	content.add_child(register)
+	var mouse_options := HBoxContainer.new()
+	mouse_options.alignment = BoxContainer.ALIGNMENT_CENTER
+	mouse_options.add_theme_constant_override("separation", 24)
+	content.add_child(mouse_options)
+	var invert_x := CheckBox.new()
+	invert_x.text = "Инверсия X"
+	invert_x.button_pressed = invert_mouse_x
+	invert_x.add_theme_color_override("font_color", Color("d0c5ae"))
+	invert_x.toggled.connect(_set_invert_mouse_x)
+	mouse_options.add_child(invert_x)
+	var invert_y := CheckBox.new()
+	invert_y.text = "Инверсия Y"
+	invert_y.button_pressed = invert_mouse_y
+	invert_y.add_theme_color_override("font_color", Color("d0c5ae"))
+	invert_y.toggled.connect(_set_invert_mouse_y)
+	mouse_options.add_child(invert_y)
 	status_label = Label.new()
 	status_label.text = "Бой с ботами доступен без логина и пароля"
 	status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -404,14 +622,31 @@ func _build_ui() -> void:
 	hud_panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
 	hud_panel.offset_left = 16
 	hud_panel.offset_right = -16
-	hud_panel.offset_top = -122
+	hud_panel.offset_top = -149
 	hud_panel.offset_bottom = -12
 	hud_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.08, 0.11, 0.84), Color("bd955d"), 8))
 	layer.add_child(hud_panel)
+	var hud_content := VBoxContainer.new()
+	hud_content.add_theme_constant_override("separation", 8)
+	hud_panel.add_child(hud_content)
+	var rune_row := HBoxContainer.new()
+	rune_row.add_theme_constant_override("separation", 8)
+	hud_content.add_child(rune_row)
+	for school in 4:
+		var rune_card := PanelContainer.new()
+		rune_card.custom_minimum_size.x = 118
+		rune_card.add_theme_stylebox_override("panel", _rune_style(SCHOOL_COLORS[school]))
+		rune_row.add_child(rune_card)
+		var rune_label := Label.new()
+		rune_label.text = "%s  0" % SCHOOL_NAMES[school]
+		rune_label.add_theme_color_override("font_color", SCHOOL_COLORS[school])
+		rune_label.add_theme_font_size_override("font_size", 14)
+		rune_card.add_child(rune_label)
+		mana_labels.append(rune_label)
 	hud = Label.new()
 	hud.add_theme_color_override("font_color", Color("f4e7cb"))
 	hud.add_theme_font_size_override("font_size", 15)
-	hud_panel.add_child(hud)
+	hud_content.add_child(hud)
 	hud_panel.visible = false
 	vitals_panel = PanelContainer.new()
 	vitals_panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
@@ -620,10 +855,13 @@ func _resume_match() -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if match_ready and event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
-		yaw -= event.relative.x * 0.003
-		pitch = clamp(pitch - event.relative.y * 0.003, -0.8, 0.4)
+		_apply_mouse_motion(event.relative)
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED else Input.MOUSE_MODE_CAPTURED
+
+func _apply_mouse_motion(relative: Vector2) -> void:
+	yaw += relative.x * mouse_sensitivity * (-1.0 if invert_mouse_x else 1.0)
+	pitch = clampf(pitch - relative.y * mouse_sensitivity * (-1.0 if invert_mouse_y else 1.0), -0.8, 0.4)
 
 func _physics_process(delta: float) -> void:
 	if not match_ready:
@@ -682,6 +920,17 @@ func _send_input(direction: Vector2) -> void:
 	if Input.is_key_pressed(KEY_G): buttons |= 128 | (selected_school << 8)
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE): buttons |= 1024
 	if region_chosen and landing_seconds > 3: buttons |= 8192 | (selected_region << 14)
+	if spell_fx_cooldown <= 0.0 and local_state == 0 and landing_seconds == 0 and result_message.is_empty():
+		var school := -1
+		if buttons & 4 and current_spells[0] > 0 and current_cool[0] <= 0.0:
+			school = int((current_spells[0] - 1) / 2)
+		elif buttons & 8 and current_spells[1] > 0 and current_cool[1] <= 0.0:
+			school = int((current_spells[1] - 1) / 2)
+		elif buttons & 2:
+			school = selected_school
+		if school >= 0:
+			_spawn_spell_fx(school)
+			spell_fx_cooldown = 0.27
 	bytes.put_u16(buttons)
 	var target_distance := 30.0 if buttons & 1024 else 6.0
 	var target := players[local_slot].position + Vector3(cos(yaw), 0, sin(yaw)) * target_distance
@@ -691,6 +940,8 @@ func _send_input(direction: Vector2) -> void:
 	udp.put_packet(bytes.data_array)
 
 func _process(delta: float) -> void:
+	spell_fx_cooldown = maxf(0.0, spell_fx_cooldown - delta)
+	_update_spell_fx(delta)
 	if not ticket.is_empty() and not match_ready:
 		status_time += delta
 		if status_time >= 2.0:
@@ -705,6 +956,10 @@ func _process(delta: float) -> void:
 	for i in PLAYERS:
 		if i != local_slot and players[i].visible:
 			players[i].position = players[i].position.lerp(targets[i], minf(1.0, delta * 12.0))
+	for i in loot_nodes.size():
+		if loot_nodes[i].visible:
+			loot_nodes[i].rotation.y += delta * 1.4
+			loot_nodes[i].get_child(0).position.y = 0.5 + sin(float(Time.get_ticks_msec()) * 0.003 + float(i)) * 0.16
 	var subject := players[local_slot ^ 1] if local_state == 2 and players[local_slot ^ 1].visible else players[local_slot]
 	var center := subject.position + Vector3(0, 1.5, 0)
 	var aiming := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
@@ -726,7 +981,9 @@ func _process(delta: float) -> void:
 		vitals_label.text = "%s  ·  НАПАРНИК %d HP" % [condition, mate_hp]
 		health_bar.value = current_hp
 		armor_bar.value = current_armor
-		hud.text = result_message if not result_message.is_empty() else "Q  %s  %.1f с       E  %s  %.1f с       МАНА  %d/%d/%d/%d       ТУМАН  %.0f м\nWASD движение   ·   ЛКМ удар   ·   F подобрать/поднять   ·   3–6 школа   ·   G передать ману" % [a, current_cool[0], b, current_cool[1], current_mana[0], current_mana[1], current_mana[2], current_mana[3], fog_radius]
+		for school in 4:
+			mana_labels[school].text = "%s%s  %d" % ["◆ " if school == selected_school else "", SCHOOL_NAMES[school], current_mana[school]]
+		hud.text = result_message if not result_message.is_empty() else "Q  %s  %.1f с       E  %s  %.1f с       ТУМАН  %.0f м\nWASD движение   ·   ЛКМ удар   ·   F подобрать/поднять   ·   3–6 школа   ·   G передать ману" % [a, current_cool[0], b, current_cool[1], fog_radius]
 
 func _read_snapshot(packet: PackedByteArray) -> void:
 	if packet.size() < 229 or packet[0] != 2:
@@ -773,6 +1030,9 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var marked := reader.get_u8()
 		var down_left := reader.get_u8()
 		var target := Vector3(x, 0, z)
+		if player_hp_cache[i] >= 0 and hp < player_hp_cache[i] and state != 2:
+			_spawn_hit_fx(target)
+		player_hp_cache[i] = hp
 		players[i].visible = state != 2
 		if i == local_slot:
 			players[i].position = players[i].position.lerp(target, 0.35) if players[i].position.distance_to(target) < 8 else target

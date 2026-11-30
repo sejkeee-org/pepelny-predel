@@ -26,6 +26,7 @@ jobs:
           GODOT=/tmp/godot/Godot_v4.7.2-stable_linux.x86_64
           "$GODOT" --headless --path game-client --editor --quit
           "$GODOT" --headless --path game-client --script res://tests/protocol.gd
+          "$GODOT" --headless --path game-client --script res://tests/visual_input.gd
           mkdir -p game-client/build/linux game-client/build/windows game-client/build/macos
           "$GODOT" --headless --path game-client --export-release Linux
           "$GODOT" --headless --path game-client --export-release 'Windows Desktop'
