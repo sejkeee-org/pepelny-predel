@@ -91,6 +91,9 @@ func NewMatch(id string, ids []int64) *Match {
 		p.HP = 100
 		p.Team = i / 2
 		p.Spells = [2]int{-1, -1}
+		if m.UserIDs[i] < 0 {
+			p.Class = i % 4
+		}
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(id))
@@ -139,6 +142,9 @@ func (m *Match) Step() {
 	}
 	if m.Ticks < 690 {
 		return
+	}
+	if m.Ticks%6 == 0 {
+		m.updateBots()
 	}
 	elapsed := now - 23
 	for i := range m.P {

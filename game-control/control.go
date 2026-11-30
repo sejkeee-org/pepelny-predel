@@ -238,10 +238,11 @@ func (c *control) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Class int `json:"class"`
+		Class int    `json:"class"`
+		Mode  string `json:"mode"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&input) != nil || input.Class < 0 || input.Class > 3 {
-		respond(w, http.StatusBadRequest, map[string]string{"error": "invalid class"})
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&input) != nil || input.Class < 0 || input.Class > 3 || (input.Mode != "" && input.Mode != "pvp" && input.Mode != "bots") {
+		respond(w, http.StatusBadRequest, map[string]string{"error": "invalid class or mode"})
 		return
 	}
 	c.mu.RLock()
@@ -257,13 +258,19 @@ func (c *control) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var search matchState
-	status, err := c.request(ctx, http.MethodPost, strings.TrimRight(dmBase, "/")+"/api/v1/games/"+strconv.FormatInt(gameID, 10)+"/matchmaking/search",
-		r.Header.Get("Authorization"), nil, &search)
+	endpoint := strings.TrimRight(dmBase, "/") + "/api/v1/games/" + strconv.FormatInt(gameID, 10) + "/matchmaking/search"
+	bearer := r.Header.Get("Authorization")
+	var body any
+	if input.Mode == "bots" {
+		endpoint = strings.TrimRight(dmBase, "/") + "/api/v1/internal/games/" + strconv.FormatInt(gameID, 10) + "/bot-matches"
+		bearer = ""
+		body = map[string]int64{"user_id": userID}
+	}
+	status, err := c.request(ctx, http.MethodPost, endpoint, bearer, body, &search)
 	if err != nil || status != http.StatusOK || search.SearchID == "" {
 		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "search unavailable"})
 		return
 	}
-	_ = userID
 	respond(w, http.StatusOK, map[string]any{"ticket": search.SearchID, "status": search.Status})
 }
 

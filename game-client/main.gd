@@ -49,6 +49,8 @@ var fog_radius := 240.0
 var hud_timer := 0.0
 var result_message := ""
 var active_request := false
+var bot_match := false
+var menu_button: Button
 
 func _ready() -> void:
 	for arg in OS.get_cmdline_user_args():
@@ -201,6 +203,10 @@ func _build_ui() -> void:
 	join.text = "ВОЙТИ И НАЙТИ МАТЧ"
 	join.pressed.connect(_start_login)
 	content.add_child(join)
+	var bots := Button.new()
+	bots.text = "БОЙ С БОТАМИ"
+	bots.pressed.connect(func(): _start_login(true))
+	content.add_child(bots)
 	var register := Button.new()
 	register.text = "СОЗДАТЬ АККАУНТ"
 	register.pressed.connect(_register)
@@ -221,17 +227,39 @@ func _build_ui() -> void:
 	crosshair.set_anchors_preset(Control.PRESET_CENTER)
 	crosshair.visible = false
 	layer.add_child(crosshair)
+	menu_button = Button.new()
+	menu_button.text = "В МЕНЮ"
+	menu_button.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	menu_button.offset_left = -120
+	menu_button.offset_right = -20
+	menu_button.offset_top = 20
+	menu_button.offset_bottom = 56
+	menu_button.visible = false
+	menu_button.pressed.connect(_return_to_menu)
+	layer.add_child(menu_button)
 
-func _start_login() -> void:
+func _return_to_menu() -> void:
+	match_ready = false
+	ticket = ""
+	result_message = ""
+	menu_button.visible = false
+	overlay.visible = true
+	hud.visible = false
+	crosshair.visible = false
+	status_label.text = "Выберите режим и начните новый матч"
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _start_login(with_bots: bool = false) -> void:
 	if active_request or login_field.text.is_empty() or password_field.text.is_empty():
 		return
 	active_request = true
+	bot_match = with_bots
 	status_label.text = "Вход..."
 	var response := await _request("POST", "/api/v1/pepelny-predel/auth/login", JSON.stringify({"login": login_field.text, "password": password_field.text}), [])
 	if response.has("access_token"):
 		access = str(response["access_token"])
 		status_label.text = "Поиск матча..."
-		var joined := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected}), ["Authorization: Bearer " + access])
+		var joined := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected, "mode": "bots" if bot_match else "pvp"}), ["Authorization: Bearer " + access])
 		if joined.has("ticket"):
 			ticket = str(joined["ticket"])
 			status_time = 2.0
@@ -284,6 +312,8 @@ func _poll_status() -> void:
 		var host := str(response.get("udp_host", server_url.get_slice("://", 1).get_slice(":", 0).get_slice("/", 0)))
 		udp.set_dest_address(host, int(response.get("udp_port", 8091)))
 		match_ready = true
+		menu_button.visible = false
+		result_message = ""
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		overlay.visible = false
 		hud.visible = true
@@ -294,17 +324,18 @@ func _poll_status() -> void:
 	active_request = false
 
 func _renew_ticket() -> void:
-	var response := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected}), ["Authorization: Bearer " + access])
+	var previous_ticket := ticket
+	var response := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected, "mode": "bots" if bot_match else "pvp"}), ["Authorization: Bearer " + access])
 	if response.has("ticket"):
 		ticket = str(response["ticket"])
 		network_tick = 0
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
-		if response.get("status","")=="waiting":
+		if response.get("status","")=="waiting" or ticket != previous_ticket:
 			match_ready=false
 			overlay.visible=true
 			hud.visible=false
 			crosshair.visible=false
-			status_label.text="Поиск нового матча..."
+			status_label.text="Подключение к матчу..." if response.get("status","")=="matched" else "Поиск нового матча..."
 			Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
 		return
 	if response.get("error","")=="authentication failed":
@@ -526,4 +557,6 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	ping_node.position = Vector3(ping_x, 0, ping_z)
 	if winner > 0 or draw > 0:
 		result_message = "НИЧЬЯ" if draw > 0 else ("ПОБЕДА" if winner - 1 == local_slot / 2 else "МАТЧ ЗАВЕРШЁН")
+		menu_button.visible = true
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		crosshair.visible = false
