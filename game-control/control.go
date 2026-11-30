@@ -32,9 +32,26 @@ type control struct {
 
 func (c *control) authBase(ctx context.Context) (string, error) {
 	if c.resolveAuth != nil {
-		return c.resolveAuth(ctx)
+		base, err := c.resolveAuth(ctx)
+		if err == nil && base != "" {
+			return base, nil
+		}
 	}
-	return c.authURL, nil
+	if c.authURL != "" {
+		return c.authURL, nil
+	}
+	return "", errors.New("authentication unavailable")
+}
+
+func (c *control) authBases(ctx context.Context) ([]string, error) {
+	discovered, err := c.authBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.authURL != "" && c.authURL != discovered {
+		return []string{c.authURL, discovered}, nil
+	}
+	return []string{discovered}, nil
 }
 
 func (c *control) dmBase(ctx context.Context) (string, error) {
@@ -148,45 +165,61 @@ func (c *control) authProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
-	base, err := c.authBase(ctx)
+	bases, err := c.authBases(ctx)
 	if err != nil {
 		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/api/v1/auth/"+action,
-		http.MaxBytesReader(w, r.Body, 4096))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 	if err != nil {
-		http.Error(w, "request failed", http.StatusInternalServerError)
+		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.client.Do(req)
-	if err != nil {
-		http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
+	for index, base := range bases {
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/api/v1/auth/"+action, bytes.NewReader(body))
+		if e != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, e := c.client.Do(req)
+		if e != nil {
+			continue
+		}
+		if resp.StatusCode >= 500 && index+1 < len(bases) {
+			resp.Body.Close()
+			continue
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 8192))
 		return
 	}
-	defer resp.Body.Close()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 8192))
+	http.Error(w, "authentication unavailable", http.StatusServiceUnavailable)
 }
 
 func (c *control) authenticate(ctx context.Context, bearer string) (int64, error) {
 	if !strings.HasPrefix(bearer, "Bearer ") {
 		return 0, errors.New("missing bearer")
 	}
-	base, err := c.authBase(ctx)
+	bases, err := c.authBases(ctx)
 	if err != nil {
 		return 0, err
 	}
 	var user struct {
 		ID int64 `json:"user_id"`
 	}
-	status, err := c.request(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/auth/introspect", bearer, nil, &user)
-	if err != nil || status != http.StatusOK || user.ID <= 0 {
-		return 0, errors.New("invalid bearer")
+	for index, base := range bases {
+		status, e := c.request(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/auth/introspect", bearer, nil, &user)
+		if (e != nil || status >= 500) && index+1 < len(bases) {
+			continue
+		}
+		if e == nil && status == http.StatusOK && user.ID > 0 {
+			return user.ID, nil
+		}
+		break
 	}
-	return user.ID, nil
+	return 0, errors.New("invalid bearer")
 }
 
 type sessionState struct {

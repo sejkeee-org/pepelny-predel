@@ -4,6 +4,7 @@ const PLAYERS := 16
 const CLASSES := ["Пиромант", "Криомант", "Громовик", "Заступник"]
 const SPELLS := ["Огненный плевок", "Кольцо жара", "Ледяное копьё", "Ледяная стена", "Громовой клин", "Ветровой толчок", "Теневая метка", "Призрачный шаг"]
 const SCHOOL_COLORS := [Color("e77744"), Color("9edbe8"), Color("efc879"), Color("8d80c7")]
+const GUEST_FILE := "user://bot_guest.json"
 var server_url := "https://games.sejkeee.tech"
 var access := ""
 var ticket := ""
@@ -27,6 +28,11 @@ var password_field: LineEdit
 var class_field: OptionButton
 var status_label: Label
 var hud: Label
+var hud_panel: PanelContainer
+var vitals_panel: PanelContainer
+var vitals_label: Label
+var health_bar: ProgressBar
+var armor_bar: ProgressBar
 var crosshair: Label
 var current_hp := 100
 var current_armor := 0
@@ -51,6 +57,7 @@ var result_message := ""
 var active_request := false
 var bot_match := false
 var menu_button: Button
+var ember_lights: Array[OmniLight3D] = []
 
 func _ready() -> void:
 	for arg in OS.get_cmdline_user_args():
@@ -71,6 +78,101 @@ func _mesh_box(size: Vector3, color: Color) -> MeshInstance3D:
 	var instance := MeshInstance3D.new()
 	instance.mesh = mesh
 	return instance
+
+func _mesh_column(radius: float, height: float, color: Color, sides: int = 6) -> MeshInstance3D:
+	var mesh := CylinderMesh.new()
+	mesh.top_radius = radius * 0.82
+	mesh.bottom_radius = radius
+	mesh.height = height
+	mesh.radial_segments = sides
+	mesh.rings = 1
+	var material := StandardMaterial3D.new()
+	material.albedo_color = color
+	material.roughness = 0.95
+	mesh.material = material
+	var piece := MeshInstance3D.new()
+	piece.mesh = mesh
+	return piece
+
+func _mesh_gem(radius: float, color: Color, glow: bool = false) -> MeshInstance3D:
+	var mesh := SphereMesh.new()
+	mesh.radius = radius
+	mesh.height = radius * 2.0
+	mesh.radial_segments = 6
+	mesh.rings = 3
+	var material := StandardMaterial3D.new()
+	material.albedo_color = color
+	material.roughness = 0.65
+	if glow:
+		material.emission_enabled = true
+		material.emission = color
+		material.emission_energy_multiplier = 0.85
+	mesh.material = material
+	var piece := MeshInstance3D.new()
+	piece.mesh = mesh
+	return piece
+
+func _add_tree(at: Vector3) -> void:
+	var trunk := _mesh_column(1.2, 7, Color("584a43"), 5)
+	trunk.position = at + Vector3(0, 3.5, 0)
+	add_child(trunk)
+	for level in 3:
+		var crown := _mesh_column(4.5 - level, 4.5, Color("304d49").lightened(level * 0.08), 5)
+		crown.position = at + Vector3(0, 7 + level * 2.7, 0)
+		add_child(crown)
+
+func _add_brazier(at: Vector3) -> void:
+	var base := _mesh_column(2.3, 1.0, Color("5b5650"), 6)
+	base.position = at + Vector3(0, 0.5, 0)
+	add_child(base)
+	var bowl := _mesh_column(1.45, 1.0, Color("26282a"), 6)
+	bowl.position = at + Vector3(0, 1.5, 0)
+	add_child(bowl)
+	var flame := _mesh_gem(1.45, Color("f2a156"), true)
+	flame.position = at + Vector3(0, 2.7, 0)
+	add_child(flame)
+	var light := OmniLight3D.new()
+	light.light_color = Color("ffad69")
+	light.light_energy = 1.8
+	light.omni_range = 24
+	light.shadow_enabled = false
+	light.position = at + Vector3(0, 3.5, 0)
+	add_child(light)
+	ember_lights.append(light)
+
+func _panel_style(background: Color, border: Color, radius: int) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = background
+	style.border_color = border
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(radius)
+	style.content_margin_left = 18
+	style.content_margin_right = 18
+	style.content_margin_top = 16
+	style.content_margin_bottom = 16
+	return style
+
+func _style_button(button: Button, primary: bool = false) -> void:
+	button.custom_minimum_size.y = 42
+	button.add_theme_font_size_override("font_size", 16)
+	button.add_theme_color_override("font_color", Color("f8ebd4"))
+	button.add_theme_color_override("font_hover_color", Color("fff5df"))
+	button.add_theme_stylebox_override("normal", _panel_style(Color("935b3e") if primary else Color("26343b"), Color("d4a86a") if primary else Color("607178"), 7))
+	button.add_theme_stylebox_override("hover", _panel_style(Color("b1734c") if primary else Color("3b5056"), Color("f7cc8d"), 7))
+	button.add_theme_stylebox_override("pressed", _panel_style(Color("74452f") if primary else Color("1b292e"), Color("d4a86a"), 7))
+
+func _style_input(field: LineEdit) -> void:
+	field.custom_minimum_size.y = 39
+	field.add_theme_color_override("font_color", Color("f7ecdd"))
+	field.add_theme_color_override("font_placeholder_color", Color("aab5b1"))
+	field.add_theme_stylebox_override("normal", _panel_style(Color("17242b"), Color("526368"), 5))
+	field.add_theme_stylebox_override("focus", _panel_style(Color("1e3038"), Color("d4a86a"), 5))
+
+func _bar_style(color: Color) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = color
+	style.set_corner_radius_all(3)
+	return style
 
 func _update_fog_ring() -> void:
 	if fog_mesh == null:
@@ -93,19 +195,39 @@ func _update_fog_ring() -> void:
 func _build_world() -> void:
 	var world := WorldEnvironment.new()
 	world.environment = Environment.new()
-	world.environment.background_mode = Environment.BG_COLOR
-	world.environment.background_color = Color("252d32")
+	var sky_material := ProceduralSkyMaterial.new()
+	sky_material.sky_top_color = Color("1c2637")
+	sky_material.sky_horizon_color = Color("b77564")
+	sky_material.ground_horizon_color = Color("6a6761")
+	sky_material.ground_bottom_color = Color("293b3c")
+	var sky := Sky.new()
+	sky.sky_material = sky_material
+	world.environment.sky = sky
+	world.environment.background_mode = Environment.BG_SKY
 	world.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	world.environment.ambient_light_color = Color("929a9a")
-	world.environment.ambient_light_energy = 0.6
+	world.environment.ambient_light_color = Color("82969c")
+	world.environment.ambient_light_energy = 0.25
+	world.environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	world.environment.fog_enabled = true
+	world.environment.fog_light_color = Color("45545a")
+	world.environment.fog_density = 0.004
 	add_child(world)
 	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-52, -30, 0)
+	sun.rotation_degrees = Vector3(-42, -38, 0)
+	sun.light_color = Color("ffd2a0")
 	sun.light_energy = 0.75
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 95
 	add_child(sun)
-	var floor := _mesh_box(Vector3(480, 1, 480), Color("4a5554"))
+	var floor := _mesh_box(Vector3(480, 1, 480), Color("34423f"))
 	floor.position.y = -0.6
 	add_child(floor)
+	for row in 8:
+		for column in 8:
+			var color := Color("3a4742") if (row + column) % 2 == 0 else Color("40504a")
+			var tile := _mesh_box(Vector3(60, 0.04, 60), color)
+			tile.position = Vector3(-210 + column * 60, -0.075, -210 + row * 60)
+			add_child(tile)
 	fog_mesh = ImmediateMesh.new()
 	var fog_material := StandardMaterial3D.new()
 	fog_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -116,33 +238,66 @@ func _build_world() -> void:
 	add_child(fog_visual)
 	_update_fog_ring()
 	var areas := [Vector3(0, 0, 0), Vector3(0, 0, -145), Vector3(145, 0, 0), Vector3(0, 0, 145)]
-	var colors := [Color("796b61"), Color("4b625a"), Color("77644d"), Color("617076")]
+	var colors := [Color("74645a"), Color("3e6157"), Color("76644d"), Color("576a70")]
 	for i in 4:
 		var center: Vector3 = areas[i]
-		var platform := _mesh_box(Vector3(48, 0.6, 48), colors[i])
+		var foundation := _mesh_column(34, 0.45, Color("363a3a"), 8)
+		foundation.position = center + Vector3(0, -0.02, 0)
+		add_child(foundation)
+		var platform := _mesh_box(Vector3(42, 0.25, 42), colors[i])
 		platform.position = center
 		add_child(platform)
+		var altar := _mesh_column(4, 2.2, Color("67645f"), 8)
+		altar.position = center + Vector3(0, 1.2, 0)
+		add_child(altar)
+		var rune := _mesh_gem(1.7, SCHOOL_COLORS[i], true)
+		rune.position = center + Vector3(0, 3.0, 0)
+		add_child(rune)
 		for n in 12:
 			var angle := float(n) * TAU / 12.0
-			var pillar := _mesh_box(Vector3(2, 4 + float(n % 3), 2), colors[i].lightened(0.12))
-			pillar.position = center + Vector3(cos(angle) * 32, 2, sin(angle) * 32)
+			var height := 4.0 + float(n % 3)
+			var pillar := _mesh_column(1.3, height, colors[i].lightened(0.12), 5)
+			pillar.position = center + Vector3(cos(angle) * 32, height * 0.5, sin(angle) * 32)
 			obstacle_points.append(Vector3(pillar.position.x, 0, pillar.position.z))
 			add_child(pillar)
+			var cap := _mesh_gem(0.75, SCHOOL_COLORS[i], true)
+			cap.position = pillar.position + Vector3(0, height * 0.5 + 0.4, 0)
+			add_child(cap)
+		if i > 0:
+			_add_brazier(center + Vector3(19, 0, 19))
+			_add_brazier(center + Vector3(-19, 0, -19))
+	for x in [-190, -95, 95, 190]:
+		for z in [-190, -95, 95, 190]:
+			_add_tree(Vector3(x, 0, z))
+	for angle_index in 16:
+		var angle := TAU * float(angle_index) / 16.0
+		var distant := _mesh_column(9 + float(angle_index % 4) * 2, 20 + float(angle_index % 5) * 8, Color("303c3b"), 5)
+		distant.position = Vector3(cos(angle) * 270, -1, sin(angle) * 270)
+		add_child(distant)
 	for i in PLAYERS:
 		var character := Node3D.new()
-		var body := _mesh_box(Vector3(1.1, 1.7, 0.7), Color.from_hsv(float(i / 2) / 8.0, 0.55, 0.85))
+		var body := _mesh_column(0.62, 1.7, Color.from_hsv(float(i / 2) / 8.0, 0.55, 0.85), 6)
 		body.position.y = 0.9
 		character.add_child(body)
-		var head := _mesh_box(Vector3(0.75, 0.7, 0.75), Color("c8b9a1"))
+		var head := _mesh_gem(0.42, Color("c8b9a1"))
 		head.position.y = 2.0
 		character.add_child(head)
+		var shoulders := _mesh_column(0.79, 0.25, Color("373d41"), 6)
+		shoulders.position.y = 1.52
+		character.add_child(shoulders)
+		var staff := _mesh_column(0.075, 2.2, Color("5a4944"), 5)
+		staff.position = Vector3(0.8, 1.1, 0.05)
+		character.add_child(staff)
+		var focus := _mesh_gem(0.18, SCHOOL_COLORS[i % 4], true)
+		focus.position = Vector3(0.8, 2.27, 0.05)
+		character.add_child(focus)
 		character.visible = false
 		add_child(character)
 		players.append(character)
 		targets.append(Vector3.ZERO)
 	for i in 16:
 		var loot := Node3D.new()
-		var crystal := _mesh_box(Vector3(0.8, 0.8, 0.8), Color("d8754a"))
+		var crystal := _mesh_gem(0.54, Color("d8754a"), true)
 		crystal.position.y = 0.5
 		loot.add_child(crystal)
 		loot.visible = false
@@ -172,55 +327,120 @@ func _build_world() -> void:
 	camera = Camera3D.new()
 	camera.current = true
 	camera.fov = 75
+	camera.position = Vector3(47, 28, 47)
 	add_child(camera)
+	camera.look_at(Vector3(0, 1, 0))
 
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
 	overlay = PanelContainer.new()
 	overlay.set_anchors_preset(Control.PRESET_CENTER)
-	overlay.custom_minimum_size = Vector2(390, 310)
+	overlay.offset_left = -490
+	overlay.offset_right = -30
+	overlay.offset_top = -285
+	overlay.offset_bottom = 285
+	overlay.custom_minimum_size = Vector2(460, 570)
+	overlay.add_theme_stylebox_override("panel", _panel_style(Color(0.055, 0.095, 0.12, 0.95), Color("cba473"), 12))
 	layer.add_child(overlay)
 	var content := VBoxContainer.new()
-	content.add_theme_constant_override("separation", 14)
+	content.add_theme_constant_override("separation", 10)
 	overlay.add_child(content)
+	var emblem := TextureRect.new()
+	emblem.texture = load("res://logo.png")
+	emblem.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	emblem.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	emblem.custom_minimum_size = Vector2(96, 72)
+	content.add_child(emblem)
 	var title := Label.new()
 	title.text = "ПЕПЕЛЬНЫЙ ПРЕДЕЛ"
-	title.add_theme_font_size_override("font_size", 28)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_color_override("font_color", Color("f0d6a8"))
+	title.add_theme_font_size_override("font_size", 27)
 	content.add_child(title)
+	var subtitle := Label.new()
+	subtitle.text = "МАГИЯ ПЕПЛА  ·  ПОСЛЕДНИЙ ДУЭТ"
+	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	subtitle.add_theme_color_override("font_color", Color("b9b7a6"))
+	subtitle.add_theme_font_size_override("font_size", 12)
+	content.add_child(subtitle)
 	login_field = LineEdit.new()
-	login_field.placeholder_text = "Логин"
+	login_field.placeholder_text = "Логин (для игры с друзьями)"
+	_style_input(login_field)
 	content.add_child(login_field)
 	password_field = LineEdit.new()
 	password_field.placeholder_text = "Пароль"
 	password_field.secret = true
+	_style_input(password_field)
 	content.add_child(password_field)
 	class_field = OptionButton.new()
 	for name in CLASSES:
 		class_field.add_item(name)
+	_style_button(class_field)
 	content.add_child(class_field)
 	var join := Button.new()
 	join.text = "ВОЙТИ И НАЙТИ МАТЧ"
+	_style_button(join)
 	join.pressed.connect(_start_login)
 	content.add_child(join)
 	var bots := Button.new()
 	bots.text = "БОЙ С БОТАМИ"
+	_style_button(bots, true)
 	bots.pressed.connect(func(): _start_login(true))
 	content.add_child(bots)
 	var register := Button.new()
 	register.text = "СОЗДАТЬ АККАУНТ"
+	_style_button(register)
 	register.pressed.connect(_register)
 	content.add_child(register)
 	status_label = Label.new()
-	status_label.text = "16 игроков · 8 дуэтов · 1 победитель"
+	status_label.text = "Бой с ботами доступен без логина и пароля"
+	status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	status_label.add_theme_color_override("font_color", Color("d0c5ae"))
+	status_label.add_theme_font_size_override("font_size", 13)
 	content.add_child(status_label)
+	hud_panel = PanelContainer.new()
+	hud_panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	hud_panel.offset_left = 16
+	hud_panel.offset_right = -16
+	hud_panel.offset_top = -122
+	hud_panel.offset_bottom = -12
+	hud_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.08, 0.11, 0.84), Color("bd955d"), 8))
+	layer.add_child(hud_panel)
 	hud = Label.new()
-	hud.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	hud.offset_top = -90
-	hud.offset_bottom = -10
-	hud.offset_left = 20
-	layer.add_child(hud)
-	hud.visible = false
+	hud.add_theme_color_override("font_color", Color("f4e7cb"))
+	hud.add_theme_font_size_override("font_size", 15)
+	hud_panel.add_child(hud)
+	hud_panel.visible = false
+	vitals_panel = PanelContainer.new()
+	vitals_panel.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	vitals_panel.position = Vector2(16, 16)
+	vitals_panel.custom_minimum_size = Vector2(318, 112)
+	vitals_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.04, 0.08, 0.11, 0.88), Color("bd955d"), 8))
+	layer.add_child(vitals_panel)
+	var vitals_content := VBoxContainer.new()
+	vitals_content.add_theme_constant_override("separation", 4)
+	vitals_panel.add_child(vitals_content)
+	vitals_label = Label.new()
+	vitals_label.text = "ПЕПЕЛЬНЫЙ ПРЕДЕЛ"
+	vitals_label.add_theme_color_override("font_color", Color("f0d6a8"))
+	vitals_content.add_child(vitals_label)
+	health_bar = ProgressBar.new()
+	health_bar.max_value = 100
+	health_bar.show_percentage = false
+	health_bar.custom_minimum_size.y = 15
+	health_bar.add_theme_stylebox_override("background", _bar_style(Color("293139")))
+	health_bar.add_theme_stylebox_override("fill", _bar_style(Color("c65b53")))
+	vitals_content.add_child(health_bar)
+	armor_bar = ProgressBar.new()
+	armor_bar.max_value = 100
+	armor_bar.show_percentage = false
+	armor_bar.custom_minimum_size.y = 11
+	armor_bar.add_theme_stylebox_override("background", _bar_style(Color("293139")))
+	armor_bar.add_theme_stylebox_override("fill", _bar_style(Color("8faec6")))
+	vitals_content.add_child(armor_bar)
+	vitals_panel.visible = false
 	crosshair = Label.new()
 	crosshair.text = "+"
 	crosshair.add_theme_font_size_override("font_size", 28)
@@ -235,6 +455,7 @@ func _build_ui() -> void:
 	menu_button.offset_top = 20
 	menu_button.offset_bottom = 56
 	menu_button.visible = false
+	_style_button(menu_button)
 	menu_button.pressed.connect(_return_to_menu)
 	layer.add_child(menu_button)
 
@@ -244,13 +465,20 @@ func _return_to_menu() -> void:
 	result_message = ""
 	menu_button.visible = false
 	overlay.visible = true
-	hud.visible = false
+	hud_panel.visible = false
+	vitals_panel.visible = false
 	crosshair.visible = false
 	status_label.text = "Выберите режим и начните новый матч"
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func _start_login(with_bots: bool = false) -> void:
-	if active_request or login_field.text.is_empty() or password_field.text.is_empty():
+	if active_request:
+		return
+	if login_field.text.is_empty() and password_field.text.is_empty() and with_bots:
+		await _start_guest_match()
+		return
+	if login_field.text.is_empty() or password_field.text.is_empty():
+		status_label.text = "Введите логин и пароль или выберите бой с ботами без входа."
 		return
 	active_request = true
 	bot_match = with_bots
@@ -258,16 +486,49 @@ func _start_login(with_bots: bool = false) -> void:
 	var response := await _request("POST", "/api/v1/pepelny-predel/auth/login", JSON.stringify({"login": login_field.text, "password": password_field.text}), [])
 	if response.has("access_token"):
 		access = str(response["access_token"])
-		status_label.text = "Поиск матча..."
-		var joined := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected, "mode": "bots" if bot_match else "pvp"}), ["Authorization: Bearer " + access])
-		if joined.has("ticket"):
-			ticket = str(joined["ticket"])
-			status_time = 2.0
-		else:
-			status_label.text = "Поиск недоступен: " + str(joined.get("error", "ошибка"))
+		await _join_match()
 	else:
 		status_label.text = "Ошибка входа. Проверьте логин и пароль."
 	active_request = false
+
+func _start_guest_match() -> void:
+	active_request = true
+	bot_match = true
+	status_label.text = "Подготовка гостевого боя..."
+	var guest: Variant = null
+	if FileAccess.file_exists(GUEST_FILE):
+		guest = JSON.parse_string(FileAccess.get_file_as_string(GUEST_FILE))
+	if guest is Dictionary and guest.has("login") and guest.has("password"):
+		var response := await _request("POST", "/api/v1/pepelny-predel/auth/login", JSON.stringify(guest), [])
+		if response.has("access_token"):
+			access = str(response["access_token"])
+		else:
+			status_label.text = "Не удалось войти в гостевой аккаунт. Проверьте сеть."
+			active_request = false
+			return
+	else:
+		var crypto := Crypto.new()
+		guest = {"login": "pepel_guest_" + crypto.generate_random_bytes(12).hex_encode(), "password": crypto.generate_random_bytes(24).hex_encode()}
+		var response := await _request("POST", "/api/v1/pepelny-predel/auth/register", JSON.stringify(guest), [])
+		if not response.has("access_token"):
+			status_label.text = "Не удалось создать гостевой аккаунт. Проверьте сеть."
+			active_request = false
+			return
+		access = str(response["access_token"])
+		var file := FileAccess.open(GUEST_FILE, FileAccess.WRITE)
+		if file != null:
+			file.store_string(JSON.stringify(guest))
+	await _join_match()
+	active_request = false
+
+func _join_match() -> void:
+	status_label.text = "Создание боя с ботами..." if bot_match else "Поиск матча..."
+	var joined := await _request("POST", "/api/v1/pepelny-predel/session", JSON.stringify({"class": class_field.selected, "mode": "bots" if bot_match else "pvp"}), ["Authorization: Bearer " + access])
+	if joined.has("ticket"):
+		ticket = str(joined["ticket"])
+		status_time = 2.0
+	else:
+		status_label.text = "Поиск недоступен: " + str(joined.get("error", "ошибка"))
 
 func _register() -> void:
 	if active_request or login_field.text.is_empty() or password_field.text.length() < 8:
@@ -316,7 +577,8 @@ func _poll_status() -> void:
 		result_message = ""
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		overlay.visible = false
-		hud.visible = true
+		hud_panel.visible = true
+		vitals_panel.visible = true
 		crosshair.visible = true
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
@@ -333,7 +595,8 @@ func _renew_ticket() -> void:
 		if response.get("status","")=="waiting" or ticket != previous_ticket:
 			match_ready=false
 			overlay.visible=true
-			hud.visible=false
+			hud_panel.visible=false
+			vitals_panel.visible=false
 			crosshair.visible=false
 			status_label.text="Подключение к матчу..." if response.get("status","")=="matched" else "Поиск нового матча..."
 			Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
@@ -342,7 +605,8 @@ func _renew_ticket() -> void:
 		match_ready=false
 		ticket=""
 		overlay.visible=true
-		hud.visible=false
+		hud_panel.visible=false
+		vitals_panel.visible=false
 		crosshair.visible=false
 		status_label.text="Сессия истекла. Войдите снова."
 		Input.mouse_mode=Input.MOUSE_MODE_VISIBLE
@@ -459,7 +723,10 @@ func _process(delta: float) -> void:
 			condition = "ВЫБОР ВЫСАДКИ: %d с · 7 крепость · 8 лес · 9 лагерь · 0 руины · выбран %d" % [landing_seconds - 3, selected_region + 1]
 		elif landing_seconds > 0:
 			condition = "ВЫСАДКА: бой через %d с" % landing_seconds
-		hud.text = result_message if not result_message.is_empty() else "%s   НАПАРНИК %d HP   ТУМАН %.0f м   МАНА %d/%d/%d/%d\nQ %s (%.1f)    E %s (%.1f)\nWASD движение · мышь камера · ЛКМ импульс · F подобрать/поднять · F+Q/E заменить\n3–6 выбрать ману: %d · G передать 3 · СКМ метка" % [condition, mate_hp, fog_radius, current_mana[0], current_mana[1], current_mana[2], current_mana[3], a, current_cool[0], b, current_cool[1], selected_school + 1]
+		vitals_label.text = "%s  ·  НАПАРНИК %d HP" % [condition, mate_hp]
+		health_bar.value = current_hp
+		armor_bar.value = current_armor
+		hud.text = result_message if not result_message.is_empty() else "Q  %s  %.1f с       E  %s  %.1f с       МАНА  %d/%d/%d/%d       ТУМАН  %.0f м\nWASD движение   ·   ЛКМ удар   ·   F подобрать/поднять   ·   3–6 школа   ·   G передать ману" % [a, current_cool[0], b, current_cool[1], current_mana[0], current_mana[1], current_mana[2], current_mana[3], fog_radius]
 
 func _read_snapshot(packet: PackedByteArray) -> void:
 	if packet.size() < 229 or packet[0] != 2:

@@ -139,3 +139,40 @@ func TestControlCreatesBotMatch(t *testing.T) {
 		t.Fatalf("bot match status: %d %s", matched.Code, matched.Body.String())
 	}
 }
+
+func TestAuthFallsBackToServiceAddress(t *testing.T) {
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/login":
+			_, _ = w.Write([]byte(`{"access_token":"access"}`))
+		case "/api/v1/auth/introspect":
+			_, _ = w.Write([]byte(`{"user_id":9}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer auth.Close()
+	c, err := newControl(auth.URL, "", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.resolveAuth = func(context.Context) (string, error) { return "http://127.0.0.1:1", nil }
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/pepelny-predel/auth/login", bytes.NewBufferString(`{"login":"guest","password":"password"}`))
+	response := httptest.NewRecorder()
+	c.handler().ServeHTTP(response, req)
+	if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("access_token")) {
+		t.Fatalf("auth fallback: %d %s", response.Code, response.Body.String())
+	}
+	userID, err := c.authenticate(context.Background(), "Bearer access")
+	if err != nil || userID != 9 {
+		t.Fatalf("introspection fallback: %d %v", userID, err)
+	}
+	c.authURL = "http://127.0.0.1:1"
+	c.resolveAuth = func(context.Context) (string, error) { return auth.URL, nil }
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/pepelny-predel/auth/login", bytes.NewBufferString(`{"login":"guest","password":"password"}`))
+	response = httptest.NewRecorder()
+	c.handler().ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("discovery fallback: %d %s", response.Code, response.Body.String())
+	}
+}
