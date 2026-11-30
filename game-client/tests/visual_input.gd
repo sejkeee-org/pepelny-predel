@@ -59,8 +59,19 @@ func _run() -> void:
 	game.prediction_sequences[2] = 2
 	game.prediction_positions[2] = Vector3(2, 0, 0)
 	game._reconcile_local_position(Vector3(1.8, 0, 0), 1)
-	if not game.predicted_position.is_equal_approx(Vector3(2.3, 0, 0)) or not game.prediction_positions[2].is_equal_approx(Vector3(2.3, 0, 0)):
+	if not game.predicted_position.is_equal_approx(Vector3(2, 0, 0)):
+		push_error("small snapshot differences moved the local player")
+		quit(1)
+		return
+	game._reconcile_local_position(Vector3(2.1, 0, 0), 1)
+	if not game.predicted_position.is_equal_approx(Vector3(2.6, 0, 0)) or not game.prediction_positions[2].is_equal_approx(Vector3(2.6, 0, 0)):
 		push_error("server correction was not applied to pending prediction")
+		quit(1)
+		return
+	var first_center: Vector3 = game._camera_center(Vector3(10, 1.5, 0), 0, 1.0 / 60.0)
+	var smooth_center: Vector3 = game._camera_center(Vector3(11, 1.5, 0), 0, 1.0 / 60.0)
+	if not first_center.is_equal_approx(Vector3(10, 1.5, 0)) or smooth_center.x <= 10.0 or smooth_center.x >= 11.0:
+		push_error("camera does not smooth position corrections")
 		quit(1)
 		return
 	print("visual input ok")

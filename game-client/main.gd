@@ -23,12 +23,17 @@ var last_snapshot_time := 0.0
 var players: Array[Node3D] = []
 var targets: Array[Vector3] = []
 var target_angles: Array[float] = []
+var remote_velocities: Array[Vector3] = []
+var remote_turn_speeds: Array[float] = []
+var remote_initialized: Array[bool] = []
 var predicted_position := Vector3.ZERO
 var prediction_ready := false
 var prediction_positions: Array[Vector3] = []
 var prediction_sequences := PackedInt32Array()
 var player_hp_cache: Array[int] = []
 var camera: Camera3D
+var camera_follow_position := Vector3.ZERO
+var camera_follow_slot := -1
 var fog_mesh: ImmediateMesh
 var overlay: PanelContainer
 var login_field: LineEdit
@@ -504,6 +509,9 @@ func _build_world() -> void:
 		players.append(character)
 		targets.append(Vector3.ZERO)
 		target_angles.append(0.0)
+		remote_velocities.append(Vector3.ZERO)
+		remote_turn_speeds.append(0.0)
+		remote_initialized.append(false)
 		player_hp_cache.append(-1)
 	for i in 16:
 		var loot := Node3D.new()
@@ -863,6 +871,8 @@ func _poll_status() -> void:
 		match_ready = true
 		prediction_ready = false
 		prediction_sequences.fill(-1)
+		remote_initialized.fill(false)
+		camera_follow_slot = -1
 		menu_button.visible = false
 		result_message = ""
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
@@ -886,6 +896,8 @@ func _renew_ticket() -> void:
 		network_tick = 0
 		prediction_ready = false
 		prediction_sequences.fill(-1)
+		remote_initialized.fill(false)
+		camera_follow_slot = -1
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		if response.get("status","")=="waiting" or ticket != previous_ticket:
 			match_ready=false
@@ -1080,16 +1092,19 @@ func _process(delta: float) -> void:
 		else:
 			local_player.position = local_player.position.lerp(predicted_position, 1.0 - exp(-24.0 * delta))
 		local_player.rotation.y = -yaw
+	var snapshot_age := clampf(float(Time.get_ticks_msec()) / 1000.0 - last_snapshot_time, 0.0, 0.05)
 	for i in PLAYERS:
 		if i != local_slot and players[i].visible:
-			players[i].position = players[i].position.lerp(targets[i], 1.0 - exp(-12.0 * delta))
-			players[i].rotation.y = lerp_angle(players[i].rotation.y, target_angles[i], 1.0 - exp(-16.0 * delta))
+			var render_target := targets[i] + remote_velocities[i] * snapshot_age
+			players[i].position = players[i].position.lerp(render_target, 1.0 - exp(-16.0 * delta))
+			var render_angle := target_angles[i] + remote_turn_speeds[i] * snapshot_age
+			players[i].rotation.y = lerp_angle(players[i].rotation.y, render_angle, 1.0 - exp(-20.0 * delta))
 	for i in loot_nodes.size():
 		if loot_nodes[i].visible:
 			loot_nodes[i].rotation.y += delta * 1.4
 			loot_nodes[i].get_child(0).position.y = 0.5 + sin(float(Time.get_ticks_msec()) * 0.003 + float(i)) * 0.16
-	var subject := players[local_slot ^ 1] if local_state == 2 and players[local_slot ^ 1].visible else players[local_slot]
-	var center := subject.position + Vector3(0, 1.5, 0)
+	var subject_slot := local_slot ^ 1 if local_state == 2 and players[local_slot ^ 1].visible else local_slot
+	var center := _camera_center(players[subject_slot].position + Vector3(0, 1.5, 0), subject_slot, delta)
 	var aiming := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
 	var distance := 3.0 if aiming else 5.0
 	var shoulder := Vector3(-sin(yaw), 0, cos(yaw)) * 0.8
@@ -1126,6 +1141,7 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	var tick := reader.get_u32()
 	if tick <= network_tick:
 		return
+	var previous_tick := network_tick
 	network_tick = tick
 	last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 	var ack := reader.get_u16()
@@ -1178,11 +1194,19 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 			down_seconds = down_left
 			crosshair.visible = state == 0
 		else:
+			var snapshot_gap := float(tick - previous_tick) / TICK_RATE if previous_tick > 0 and tick - previous_tick <= 8 else 0.0
+			if remote_initialized[i] and snapshot_gap > 0.0 and targets[i].distance_to(target) < 8.0:
+				remote_velocities[i] = ((target - targets[i]) / snapshot_gap).limit_length(12.0)
+				remote_turn_speeds[i] = clampf(wrapf(-angle - target_angles[i], -PI, PI) / snapshot_gap, -12.0, 12.0)
+			else:
+				remote_velocities[i] = Vector3.ZERO
+				remote_turn_speeds[i] = 0.0
 			targets[i] = target
 			target_angles[i] = -angle
-			if network_tick <= 3 or players[i].position.distance_to(target) > 8.0:
+			if not remote_initialized[i] or players[i].position.distance_to(target) > 8.0:
 				players[i].position = target
 				players[i].rotation.y = -angle
+				remote_initialized[i] = true
 			if i == (local_slot ^ 1):
 				mate_hp = hp
 		var body := players[i].get_child(0) as MeshInstance3D
@@ -1238,7 +1262,7 @@ func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
 	if prediction_sequences[ack % 256] != ack:
 		return
 	var correction := server_position - prediction_positions[ack % 256]
-	if correction.length() < 0.12:
+	if correction.length() < 0.5:
 		return
 	predicted_position += correction
 	var pending := (sequence - ack + 65536) % 65536
@@ -1246,3 +1270,11 @@ func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
 		var newer := (ack + offset) % 65536
 		if prediction_sequences[newer % 256] == newer:
 			prediction_positions[newer % 256] += correction
+
+func _camera_center(subject_position: Vector3, subject_slot: int, delta: float) -> Vector3:
+	if camera_follow_slot != subject_slot:
+		camera_follow_position = subject_position
+		camera_follow_slot = subject_slot
+	else:
+		camera_follow_position = camera_follow_position.lerp(subject_position, 1.0 - exp(-12.0 * delta))
+	return camera_follow_position
