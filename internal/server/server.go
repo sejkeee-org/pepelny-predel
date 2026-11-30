@@ -383,6 +383,10 @@ func (s *Server) RunUDP(ctx context.Context, address string) error {
 		return e
 	}
 	defer conn.Close()
+	return s.serveUDP(ctx, conn)
+}
+
+func (s *Server) serveUDP(ctx context.Context, conn *net.UDPConn) error {
 	go s.tick(ctx, conn)
 	buf := make([]byte, 256)
 	for {

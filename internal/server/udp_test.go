@@ -18,13 +18,12 @@ func TestUDPInputAndAuthoritativeSnapshot(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	address := listener.LocalAddr().String()
-	_ = listener.Close()
+	defer listener.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- s.RunUDP(ctx, address) }()
-	remote, e := net.ResolveUDPAddr("udp", address)
+	go func() { done <- s.serveUDP(ctx, listener) }()
+	remote, e := net.ResolveUDPAddr("udp", listener.LocalAddr().String())
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -45,7 +44,12 @@ func TestUDPInputAndAuthoritativeSnapshot(t *testing.T) {
 		}
 	}
 	if !gotPong {
-		t.Fatal("UDP health reply missing")
+		select {
+		case err := <-done:
+			t.Fatalf("UDP server stopped before health reply: %v", err)
+		default:
+			t.Fatal("UDP health reply missing")
+		}
 	}
 	raw, _ := hex.DecodeString(ticket)
 	packet := make([]byte, 30)
