@@ -56,6 +56,21 @@ func TestManaCooldownAndFriendlyFire(t *testing.T) {
 		t.Fatal("second cast after cooldown failed")
 	}
 }
+
+func TestSuccessfulCastAppearsInSnapshot(t *testing.T) {
+	m := fixture()
+	p := &m.P[0]
+	p.Spells[0] = 0
+	p.Mana[0] = 1
+	m.cast(0, 0, 1)
+	if got := m.Snapshot(1)[32+11]; got != 0x11 {
+		t.Fatalf("cast event missing from player snapshot: %x", got)
+	}
+	m.cast(0, 0, 1.1)
+	if got := m.Snapshot(1)[32+11]; got != 0x11 {
+		t.Fatalf("rejected cast changed event: %x", got)
+	}
+}
 func TestInvalidPlacementKeepsMana(t *testing.T) {
 	m := fixture()
 	p := &m.P[0]

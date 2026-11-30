@@ -49,11 +49,22 @@ func _run() -> void:
 		push_error("spell effect did not start")
 		quit(1)
 		return
-	game._update_spell_fx(0.3)
+	game._update_spell_fx(0.6)
 	if effect.visible:
 		push_error("spell effect did not expire")
 		quit(1)
 		return
+	var poses := {}
+	for skill in 8:
+		game._spawn_spell_fx(skill)
+		game._update_cast_animations(0.1)
+		var pose := str(game.left_sleeves[0].rotation, game.right_sleeves[0].rotation, game.staves[0].rotation, game.bodies[0].position.y, game.hoods[0].position.y)
+		if poses.has(pose):
+			push_error("skills share the same casting pose: %d and %d" % [poses[pose], skill])
+			quit(1)
+			return
+		poses[pose] = skill
+		game._update_spell_fx(0.1)
 	game.players[0].position = Vector3.ZERO
 	game.loot_nodes[0].visible = true
 	game.loot_nodes[0].position = Vector3(2.5, 0, 0)

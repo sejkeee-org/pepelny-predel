@@ -53,6 +53,7 @@ type Player struct {
 	PickupLockUntil                                                              float64
 	PickupRequiresRelease                                                        bool
 	DropHeld, PingHeld                                                           bool
+	LastCastSkill, CastSeq                                                       uint8
 	Region                                                                       int
 	HasRegion                                                                    bool
 }
@@ -505,6 +506,8 @@ func (m *Match) cast(i, slot int, now float64) {
 	}
 	p.Mana[schools[sp]] -= costs[sp]
 	p.Cool[sp] = now + cooldown[sp]
+	p.LastCastSkill = uint8(sp + 1)
+	p.CastSeq++
 	p.HealUntil = 0
 	p.PlateUntil = 0
 	switch sp {
@@ -705,6 +708,8 @@ func (m *Match) Snapshot(slot int) []byte {
 		}
 		if q.Down {
 			b[o+11] = byte(clamp(math.Ceil(q.DownUntil-now), 0, 20))
+		} else if !q.Dead && q.LastCastSkill > 0 {
+			b[o+11] = (q.CastSeq&15)<<4 | q.LastCastSkill
 		}
 	}
 	var nearby []int

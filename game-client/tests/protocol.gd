@@ -30,9 +30,17 @@ func run_test() -> void:
 		return
 	packet[1] = 202
 	packet[44] = 102
+	packet[55] = 0x11
 	scene._read_snapshot(packet)
-	if absf(scene.remote_velocities[1].x - 6.4) > 0.01:
-		push_error("remote movement velocity was not reconstructed")
+	if absf(scene.remote_velocities[1].x - 6.4) > 0.01 or scene.cast_animation_skill[1] != 0 or not scene.spell_fx[0].visible:
+		push_error("remote movement or spell cast was not reconstructed")
+		quit(1)
+		return
+	var next_effect: int = scene.next_spell_fx
+	packet[1] = 204
+	scene._read_snapshot(packet)
+	if scene.next_spell_fx != next_effect:
+		push_error("one cast event played more than once")
 		quit(1)
 		return
 	quit(0)

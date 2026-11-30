@@ -4,6 +4,7 @@ const PLAYERS := 16
 const TICK_RATE := 64
 const CLASSES := ["Пиромант", "Криомант", "Громовик", "Заступник"]
 const SPELLS := ["Огненный плевок", "Кольцо жара", "Ледяное копьё", "Ледяная стена", "Громовой клин", "Ветровой толчок", "Теневая метка", "Призрачный шаг"]
+const SPELL_COSTS := [1, 3, 1, 3, 2, 2, 1, 2]
 const SCHOOL_COLORS := [Color("e77744"), Color("9edbe8"), Color("efc879"), Color("8d80c7")]
 const GUEST_FILE := "user://bot_guest.json"
 const SETTINGS_FILE := "user://settings.json"
@@ -31,6 +32,14 @@ var prediction_ready := false
 var prediction_positions: Array[Vector3] = []
 var prediction_sequences := PackedInt32Array()
 var player_hp_cache: Array[int] = []
+var left_sleeves: Array[Node3D] = []
+var right_sleeves: Array[Node3D] = []
+var staves: Array[Node3D] = []
+var bodies: Array[Node3D] = []
+var hoods: Array[Node3D] = []
+var cast_animation_skill := PackedInt32Array()
+var cast_animation_time := PackedFloat32Array()
+var cast_event_codes := PackedByteArray()
 var camera: Camera3D
 var camera_follow_position := Vector3.ZERO
 var camera_follow_slot := -1
@@ -85,6 +94,9 @@ var mouse_sensitivity := 0.003
 var mana_labels: Array[Label] = []
 var spell_fx: Array[Node3D] = []
 var spell_fx_life: Array[float] = []
+var spell_fx_duration: Array[float] = []
+var spell_fx_skill: Array[int] = []
+var spell_fx_direction: Array[Vector3] = []
 var next_spell_fx := 0
 var spell_fx_cooldown := 0.0
 var spell_light: OmniLight3D
@@ -101,6 +113,10 @@ func _ready() -> void:
 	prediction_positions.resize(256)
 	prediction_sequences.resize(256)
 	prediction_sequences.fill(-1)
+	cast_animation_skill.resize(PLAYERS)
+	cast_animation_skill.fill(-1)
+	cast_animation_time.resize(PLAYERS)
+	cast_event_codes.resize(PLAYERS)
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--server="):
 			server_url = arg.trim_prefix("--server=").trim_suffix("/")
@@ -208,10 +224,17 @@ func _build_spell_fx() -> void:
 		circle.mesh = circle_mesh
 		circle.position.y = -1.25
 		effect.add_child(circle)
+		for shard_index in 3:
+			var shard := _mesh_gem(0.24, SCHOOL_COLORS[0], true)
+			shard.visible = false
+			effect.add_child(shard)
 		effect.visible = false
 		add_child(effect)
 		spell_fx.append(effect)
 		spell_fx_life.append(0.0)
+		spell_fx_duration.append(0.0)
+		spell_fx_skill.append(-1)
+		spell_fx_direction.append(Vector3.ZERO)
 	spell_light = OmniLight3D.new()
 	spell_light.omni_range = 11.0
 	spell_light.light_energy = 1.4
@@ -219,43 +242,106 @@ func _build_spell_fx() -> void:
 	spell_light.visible = false
 	add_child(spell_light)
 
-func _spawn_spell_fx(school: int) -> void:
+func _set_spell_segment(effect: Node3D, index: int, start: Vector3, end: Vector3, width: float) -> void:
+	var segment := effect.get_child(index) as MeshInstance3D
+	segment.visible = true
+	(segment.mesh as BoxMesh).size = Vector3(width, width, start.distance_to(end))
+	segment.position = (start + end) * 0.5
+	segment.look_at(effect.to_global(end), Vector3.UP)
+
+func _spawn_spell_fx(skill: int, caster_slot: int = -1) -> void:
+	if caster_slot < 0:
+		caster_slot = local_slot
 	var index := next_spell_fx
 	next_spell_fx = (next_spell_fx + 1) % spell_fx.size()
 	var effect := spell_fx[index]
+	var school := skill - 8 if skill >= 8 else int(skill / 2)
 	var color: Color = SCHOOL_COLORS[school]
-	var distance := 12.0
-	var direction := Vector3(cos(yaw), 0, sin(yaw))
+	var cast_yaw := yaw if caster_slot == local_slot else -players[caster_slot].rotation.y
+	var direction := Vector3(cos(cast_yaw), 0, sin(cast_yaw))
 	var side := Vector3(-direction.z, 0, direction.x)
-	effect.position = players[local_slot].position + Vector3(0, 1.45, 0)
-	var previous := Vector3.ZERO
+	effect.position = players[caster_slot].position + Vector3(0, 1.45, 0)
 	for segment_index in 3:
-		var next := direction * distance * float(segment_index + 1) / 3.0
-		if segment_index < 2:
-			next += side * randf_range(-0.45, 0.45) + Vector3(0, randf_range(-0.3, 0.45), 0)
-		var segment := effect.get_child(segment_index) as MeshInstance3D
-		segment.visible = true
-		(segment.mesh as BoxMesh).size = Vector3(0.28 if school == 0 else 0.18, 0.28 if school == 0 else 0.18, previous.distance_to(next))
-		segment.position = (previous + next) * 0.5
-		segment.look_at(effect.to_global(next), Vector3.UP)
-		(segment.mesh.material as StandardMaterial3D).albedo_color = color
-		(segment.mesh.material as StandardMaterial3D).emission = color
-		previous = next
+		effect.get_child(segment_index).visible = false
 	var burst := effect.get_child(3) as MeshInstance3D
-	burst.position = previous
+	burst.visible = true
+	burst.position = Vector3.ZERO
+	burst.scale = Vector3.ONE
 	(burst.mesh.material as StandardMaterial3D).albedo_color = color
 	(burst.mesh.material as StandardMaterial3D).emission = color
 	var circle := effect.get_child(4) as MeshInstance3D
-	circle.visible = true
+	circle.visible = false
+	circle.position = Vector3(0, -1.25, 0)
+	circle.rotation = Vector3.ZERO
+	circle.scale = Vector3.ONE
 	(circle.mesh.material as StandardMaterial3D).albedo_color = color
 	(circle.mesh.material as StandardMaterial3D).emission = color
+	for shard_index in 3:
+		var shard := effect.get_child(5 + shard_index) as MeshInstance3D
+		shard.visible = false
+		shard.scale = Vector3.ONE
+		(shard.mesh.material as StandardMaterial3D).albedo_color = color
+		(shard.mesh.material as StandardMaterial3D).emission = color
+	match skill:
+		0: # Fire spit: a compact bolt with trailing embers.
+			_set_spell_segment(effect, 0, direction, direction * 5.0, 0.42)
+			burst.position = direction * 5.0
+			for j in 3:
+				var shard := effect.get_child(5 + j) as Node3D
+				shard.visible = true
+				shard.position = direction * float(j + 1) + side * float(j - 1) * 0.28
+		1: # Heat ring: an expanding ground rune.
+			circle.visible = true
+			burst.position = Vector3(0, -1.0, 0)
+		2: # Ice spear: a long narrow thrust.
+			_set_spell_segment(effect, 0, direction * 0.7, direction * 8.0, 0.14)
+			burst.position = direction * 8.0
+			burst.scale = Vector3(0.5, 0.5, 1.8)
+		3: # Ice wall: three shards rise at the placement point.
+			effect.position += direction * 6.0
+			circle.visible = true
+			for j in 3:
+				var shard := effect.get_child(5 + j) as Node3D
+				shard.visible = true
+				shard.position = side * float(j - 1) * 1.25 + Vector3(0, -0.9, 0)
+				shard.scale = Vector3(1.8, 0.1, 1.8)
+		4: # Lightning cleave: a zigzag fork.
+			_set_spell_segment(effect, 0, Vector3.ZERO, direction * 3.0 + side * 0.8, 0.2)
+			_set_spell_segment(effect, 1, direction * 3.0 + side * 0.8, direction * 6.0 - side * 0.6, 0.15)
+			_set_spell_segment(effect, 2, direction * 6.0 - side * 0.6, direction * 9.0, 0.22)
+			burst.position = direction * 9.0
+		5: # Wind push: a vertical moving wave.
+			circle.visible = true
+			circle.rotation.x = PI / 2.0
+			circle.position = direction * 2.0
+			burst.position = direction * 2.0
+		6: # Shadow mark: a thin ray and target seal.
+			_set_spell_segment(effect, 0, Vector3.ZERO, direction * 9.0, 0.07)
+			circle.visible = true
+			circle.position = direction * 9.0 - Vector3(0, 1.0, 0)
+			burst.position = direction * 9.0
+		7: # Ghost step: a departure and arrival portal.
+			circle.visible = true
+			circle.position = direction * 5.0 - Vector3(0, 0.7, 0)
+			burst.position = direction * 5.0
+			for j in 3:
+				var shard := effect.get_child(5 + j) as Node3D
+				shard.visible = true
+				shard.position = side * float(j - 1) * 0.6 - direction * 0.6
+		_: # Basic school attack.
+			_set_spell_segment(effect, 0, Vector3.ZERO, direction * 8.0, 0.18)
+			burst.position = direction * 8.0
 	effect.scale = Vector3.ONE
 	effect.visible = true
-	spell_fx_life[index] = 0.22
-	spell_light.position = effect.position + direction * 7.0
+	spell_fx_skill[index] = skill
+	spell_fx_direction[index] = direction
+	spell_fx_duration[index] = 0.5 if skill == 1 or skill == 3 else 0.38
+	spell_fx_life[index] = spell_fx_duration[index]
+	spell_light.position = effect.position + direction * 4.0
 	spell_light.light_color = color
 	spell_light.visible = true
-	spell_light_life = 0.22
+	spell_light_life = 0.24
+	_play_cast_animation(caster_slot, skill)
 
 func _spawn_hit_fx(at: Vector3) -> void:
 	var index := next_spell_fx
@@ -265,12 +351,16 @@ func _spawn_hit_fx(at: Vector3) -> void:
 	for segment_index in 3:
 		effect.get_child(segment_index).visible = false
 	effect.get_child(4).visible = false
+	for shard_index in 3:
+		effect.get_child(5 + shard_index).visible = false
 	var burst := effect.get_child(3) as MeshInstance3D
 	burst.position = Vector3.ZERO
 	(burst.mesh.material as StandardMaterial3D).albedo_color = Color("f2b06b")
 	(burst.mesh.material as StandardMaterial3D).emission = Color("f2b06b")
 	effect.scale = Vector3.ONE
 	effect.visible = true
+	spell_fx_skill[index] = -1
+	spell_fx_duration[index] = 0.22
 	spell_fx_life[index] = 0.22
 	spell_light.position = effect.position
 	spell_light.light_color = Color("f2b06b")
@@ -288,7 +378,78 @@ func _update_spell_fx(delta: float) -> void:
 		if spell_fx_life[index] <= 0.0:
 			spell_fx[index].visible = false
 		else:
-			spell_fx[index].scale = Vector3.ONE * clampf(spell_fx_life[index] / 0.22, 0.05, 1.0)
+			var progress := 1.0 - spell_fx_life[index] / spell_fx_duration[index]
+			var skill := spell_fx_skill[index]
+			var effect := spell_fx[index]
+			var circle := effect.get_child(4) as Node3D
+			match skill:
+				0, 2:
+					effect.position += spell_fx_direction[index] * delta * (16.0 if skill == 0 else 22.0)
+					effect.scale = Vector3.ONE * (1.0 - progress * 0.55)
+				1:
+					circle.scale = Vector3.ONE * (0.3 + progress * 4.0)
+				3:
+					for j in 3:
+						var shard := effect.get_child(5 + j) as Node3D
+						shard.scale.y = 0.1 + minf(1.0, progress * 4.0) * 7.0
+						shard.position.y = -0.9 + minf(1.0, progress * 4.0) * 1.3
+				5:
+					circle.position += spell_fx_direction[index] * delta * 13.0
+					circle.scale = Vector3.ONE * (0.5 + progress * 2.4)
+				6, 7:
+					circle.scale = Vector3.ONE * (0.5 + progress * 1.8)
+				_:
+					effect.scale = Vector3.ONE * clampf(1.0 - progress * 0.75, 0.15, 1.0)
+
+func _play_cast_animation(slot: int, skill: int) -> void:
+	cast_animation_skill[slot] = skill
+	cast_animation_time[slot] = 0.42
+
+func _update_cast_animations(delta: float) -> void:
+	for slot in PLAYERS:
+		if cast_animation_time[slot] <= 0.0:
+			continue
+		cast_animation_time[slot] = maxf(0.0, cast_animation_time[slot] - delta)
+		var phase := 1.0 - cast_animation_time[slot] / 0.42
+		var pulse := sin(phase * PI)
+		var left := left_sleeves[slot]
+		var right := right_sleeves[slot]
+		var staff := staves[slot]
+		left.rotation = Vector3(-0.25, 0, 0)
+		right.rotation = Vector3(0.25, 0, 0)
+		staff.rotation = Vector3.ZERO
+		bodies[slot].position.y = 0.78
+		hoods[slot].position.y = 2.04
+		match cast_animation_skill[slot]:
+			0, 8, 9, 10, 11: # Fire bolt and basic attack thrust.
+				right.rotation.z = -1.1 * pulse
+				staff.rotation.z = -0.55 * pulse
+			1: # Fire ring: both arms open.
+				left.rotation.z = 0.9 * pulse
+				right.rotation.z = -0.9 * pulse
+			2: # Ice spear: overhead stab.
+				right.rotation.x += 1.4 * pulse
+				staff.rotation.x = 0.9 * pulse
+			3: # Ice wall: two-handed slam.
+				left.rotation.z = -1.0 * pulse
+				right.rotation.z = 1.0 * pulse
+				bodies[slot].position.y -= 0.22 * pulse
+			4: # Lightning cleave: sharp lateral slash.
+				right.rotation.y = 1.5 * sin(phase * TAU)
+				staff.rotation.y = 0.9 * sin(phase * TAU)
+			5: # Wind push: outward sweep.
+				left.rotation.y = -1.1 * pulse
+				right.rotation.y = 1.1 * pulse
+			6: # Shadow mark: precise pointing gesture.
+				left.rotation.z = -0.45 * pulse
+				right.rotation.z = -1.35 * pulse
+			7: # Ghost step: crouch and fold arms.
+				bodies[slot].position.y -= 0.5 * pulse
+				hoods[slot].position.y -= 0.5 * pulse
+				left.rotation.x -= 0.8 * pulse
+				right.rotation.x += 0.8 * pulse
+		if cast_animation_time[slot] <= 0.0:
+			cast_animation_skill[slot] = -1
 
 func _add_tree(at: Vector3) -> void:
 	var trunk := _mesh_column(1.2, 7, Color("584a43"), 5)
@@ -471,6 +632,7 @@ func _build_world() -> void:
 		(body.mesh as CylinderMesh).top_radius = 0.48
 		body.position.y = 0.78
 		character.add_child(body)
+		bodies.append(body)
 		var cape := _mesh_column(0.73, 1.35, Color("302d3a"), 5)
 		(cape.mesh as CylinderMesh).top_radius = 0.28
 		cape.position = Vector3(-0.32, 0.84, 0)
@@ -482,6 +644,7 @@ func _build_world() -> void:
 		hood.position = Vector3(0, 2.04, 0)
 		(hood.mesh as PrimitiveMesh).material = (body.mesh as PrimitiveMesh).material
 		character.add_child(hood)
+		hoods.append(hood)
 		var face := _mesh_gem(0.31, Color("211f28"))
 		face.position = Vector3(0.31, 1.87, 0)
 		face.visibility_range_end = 55.0
@@ -492,6 +655,10 @@ func _build_world() -> void:
 			sleeve.rotation.x = float(side) * 0.25
 			sleeve.visibility_range_end = 45.0
 			character.add_child(sleeve)
+			if side < 0:
+				left_sleeves.append(sleeve)
+			else:
+				right_sleeves.append(sleeve)
 			var eye := _mesh_gem(0.055, SCHOOL_COLORS[i % 4], true)
 			eye.position = Vector3(0.60, 1.9, float(side) * 0.13)
 			eye.visibility_range_end = 32.0
@@ -500,6 +667,7 @@ func _build_world() -> void:
 		staff.position = Vector3(0.17, 1.1, 0.95)
 		staff.visibility_range_end = 60.0
 		character.add_child(staff)
+		staves.append(staff)
 		var focus := _mesh_gem(0.22, SCHOOL_COLORS[i % 4], true)
 		focus.position = Vector3(0.17, 2.25, 0.95)
 		focus.visibility_range_end = 60.0
@@ -872,6 +1040,7 @@ func _poll_status() -> void:
 		prediction_ready = false
 		prediction_sequences.fill(-1)
 		remote_initialized.fill(false)
+		cast_event_codes.fill(0)
 		camera_follow_slot = -1
 		menu_button.visible = false
 		result_message = ""
@@ -897,6 +1066,7 @@ func _renew_ticket() -> void:
 		prediction_ready = false
 		prediction_sequences.fill(-1)
 		remote_initialized.fill(false)
+		cast_event_codes.fill(0)
 		camera_follow_slot = -1
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		if response.get("status","")=="waiting" or ticket != previous_ticket:
@@ -1006,15 +1176,15 @@ func _send_input(direction: Vector2) -> void:
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE): buttons |= 1024
 	if region_chosen and landing_seconds > 3: buttons |= 8192 | (selected_region << 14)
 	if spell_fx_cooldown <= 0.0 and local_state == 0 and landing_seconds == 0 and result_message.is_empty():
-		var school := -1
+		var skill := -1
 		if buttons & 4 and current_spells[0] > 0 and current_cool[0] <= 0.0:
-			school = int((current_spells[0] - 1) / 2)
+			skill = current_spells[0] - 1
 		elif buttons & 8 and current_spells[1] > 0 and current_cool[1] <= 0.0:
-			school = int((current_spells[1] - 1) / 2)
+			skill = current_spells[1] - 1
 		elif buttons & 2:
-			school = selected_school
-		if school >= 0:
-			_spawn_spell_fx(school)
+			skill = 8 + selected_school
+		if skill >= 0 and (skill >= 8 or current_mana[int(skill / 2)] >= SPELL_COSTS[skill]):
+			_spawn_spell_fx(skill, local_slot)
 			spell_fx_cooldown = 0.27
 	bytes.put_u16(buttons)
 	var target_distance := 30.0 if buttons & 1024 else 6.0
@@ -1073,6 +1243,7 @@ func _pickup_hint() -> String:
 func _process(delta: float) -> void:
 	spell_fx_cooldown = maxf(0.0, spell_fx_cooldown - delta)
 	_update_spell_fx(delta)
+	_update_cast_animations(delta)
 	if not ticket.is_empty() and not match_ready:
 		status_time += delta
 		if status_time >= 2.0:
@@ -1184,7 +1355,7 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var state := reader.get_u8()
 		var team := reader.get_u8()
 		var marked := reader.get_u8()
-		var down_left := reader.get_u8()
+		var cast_or_down := reader.get_u8()
 		var target := Vector3(x, 0, z)
 		if player_hp_cache[i] >= 0 and hp < player_hp_cache[i] and state != 2:
 			_spawn_hit_fx(target)
@@ -1195,9 +1366,10 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 			current_hp = hp
 			current_armor = armor
 			local_state = state
-			down_seconds = down_left
+			down_seconds = cast_or_down if state == 1 else 0
 			crosshair.visible = state == 0
 		else:
+			var was_initialized := remote_initialized[i]
 			var snapshot_gap := float(tick - previous_tick) / TICK_RATE if previous_tick > 0 and tick - previous_tick <= 8 else 0.0
 			if remote_initialized[i] and snapshot_gap > 0.0 and targets[i].distance_to(target) < 8.0:
 				remote_velocities[i] = ((target - targets[i]) / snapshot_gap).limit_length(12.0)
@@ -1211,6 +1383,10 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 				players[i].position = target
 				players[i].rotation.y = -angle
 				remote_initialized[i] = true
+			if state == 0:
+				if was_initialized and cast_or_down != cast_event_codes[i] and (cast_or_down & 15) > 0:
+					_spawn_spell_fx((cast_or_down & 15) - 1, i)
+				cast_event_codes[i] = cast_or_down
 			if i == (local_slot ^ 1):
 				mate_hp = hp
 		var body := players[i].get_child(0) as MeshInstance3D
