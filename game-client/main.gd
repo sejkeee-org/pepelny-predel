@@ -1257,6 +1257,7 @@ func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
 	if not prediction_ready or predicted_position.distance_to(server_position) > 8.0:
 		predicted_position = server_position
 		players[local_slot].position = server_position
+		prediction_sequences.fill(-1)
 		prediction_ready = true
 		return
 	if prediction_sequences[ack % 256] != ack:

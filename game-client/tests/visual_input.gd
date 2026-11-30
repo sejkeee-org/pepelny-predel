@@ -51,6 +51,15 @@ func _run() -> void:
 		quit(1)
 		return
 	game.prediction_ready = false
+	game.prediction_sequences[1] = 1
+	game.prediction_positions[1] = Vector3.ZERO
+	game._reconcile_local_position(Vector3(180, 0, -2), 0)
+	game._reconcile_local_position(Vector3(180, 0, -2), 1)
+	if not game.predicted_position.is_equal_approx(Vector3(180, 0, -2)) or game.prediction_sequences[1] != -1:
+		push_error("input history from before spawning moved the player")
+		quit(1)
+		return
+	game.prediction_ready = false
 	game._reconcile_local_position(Vector3(1, 0, 0), 0)
 	game.predicted_position = Vector3(2, 0, 0)
 	game.sequence = 2
