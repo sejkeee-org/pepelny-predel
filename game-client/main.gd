@@ -1106,11 +1106,7 @@ func _process(delta: float) -> void:
 	var subject_slot := local_slot ^ 1 if local_state == 2 and players[local_slot ^ 1].visible else local_slot
 	var center := _camera_center(players[subject_slot].position + Vector3(0, 1.5, 0), subject_slot, delta)
 	var aiming := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
-	var distance := 3.0 if aiming else 5.0
-	var shoulder := Vector3(-sin(yaw), 0, cos(yaw)) * 0.8
-	camera.position = center + shoulder + Vector3(-cos(yaw) * distance, 2.7 + pitch * 4, -sin(yaw) * distance)
-	camera.fov = 64 if aiming else 75
-	camera.look_at(center + Vector3(cos(yaw) * 8, pitch * 5, sin(yaw) * 8))
+	_position_camera(center, aiming)
 	hud_timer += delta
 	if hud_timer >= 0.1:
 		hud_timer = 0
@@ -1130,6 +1126,14 @@ func _process(delta: float) -> void:
 		for school in 4:
 			mana_labels[school].text = "%s%s  %d" % ["◆ " if school == selected_school else "", SCHOOL_NAMES[school], current_mana[school]]
 		hud.text = result_message if not result_message.is_empty() else "Q  %s  %.1f с       E  %s  %.1f с       ТУМАН  %.0f м\nWASD движение   ·   ЛКМ удар   ·   F подобрать/поднять   ·   3–6 школа   ·   G передать ману" % [a, current_cool[0], b, current_cool[1], fog_radius]
+
+func _position_camera(center: Vector3, aiming: bool) -> void:
+	var distance := 3.0 if aiming else 5.0
+	var shoulder := Vector3(-sin(yaw), 0, cos(yaw)) * 0.8
+	camera.position = center + shoulder + Vector3(-cos(yaw) * distance, distance * tan(0.25), -sin(yaw) * distance)
+	camera.fov = 64 if aiming else 75
+	var look_direction := Vector3(cos(yaw) * cos(pitch), sin(pitch), sin(yaw) * cos(pitch))
+	camera.look_at(camera.position + look_direction)
 
 func _read_snapshot(packet: PackedByteArray) -> void:
 	if packet.size() < 229 or packet[0] != 2:
