@@ -44,6 +44,8 @@ type Player struct {
 	Input                                                                        uint16
 	Buttons                                                                      uint16
 	Seq                                                                          uint16
+	InputMask                                                                    uint16
+	InputSeen                                                                    bool
 	MoveX, MoveZ                                                                 float64
 	AimX, AimZ                                                                   float64
 	MarkedUntil                                                                  float64
@@ -120,10 +122,25 @@ func (m *Match) Input(slot int, b []byte) {
 	}
 	p := &m.P[slot]
 	seq := binary.LittleEndian.Uint16(b)
-	if p.Input != 0 && int16(seq-p.Input) <= 0 {
-		return
+	if p.InputSeen {
+		advance := int16(seq - p.Input)
+		if advance <= 0 {
+			lag := int16(p.Input - seq)
+			if lag >= 0 && lag < 16 {
+				p.InputMask |= 1 << lag
+			}
+			return
+		}
+		if advance >= 16 {
+			p.InputMask = 1
+		} else {
+			p.InputMask = p.InputMask<<advance | 1
+		}
+	} else {
+		p.InputMask = 1
 	}
 	p.Input = seq
+	p.InputSeen = true
 	p.MoveX = float64(int8(b[2])) / 127
 	p.MoveZ = float64(int8(b[3])) / 127
 	p.Yaw = float64(binary.LittleEndian.Uint16(b[4:])) * 2 * math.Pi / 65535
@@ -689,6 +706,7 @@ func (m *Match) Snapshot(slot int) []byte {
 		}
 	}
 	binary.LittleEndian.PutUint16(b[28:], uint16(math.Round(math.Max(0, p.ImpulseCool-now)*10)))
+	binary.LittleEndian.PutUint16(b[30:], p.InputMask)
 	for i, q := range m.P {
 		o := 32 + i*12
 		binary.LittleEndian.PutUint16(b[o:], uint16(int16(math.Round(q.X*10))))

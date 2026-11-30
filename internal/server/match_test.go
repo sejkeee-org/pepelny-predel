@@ -135,6 +135,29 @@ func TestInputSequence(t *testing.T) {
 	}
 }
 
+func TestInputReceiptMaskTracksLossAndReordering(t *testing.T) {
+	m := fixture()
+	packet := make([]byte, 13)
+	for _, seq := range []uint16{10, 12, 11} {
+		binary.LittleEndian.PutUint16(packet, seq)
+		m.Input(0, packet)
+	}
+	if m.P[0].Seq != 12 || m.P[0].InputMask != 0b111 {
+		t.Fatalf("reordered UDP input not tracked: seq=%d mask=%016b", m.P[0].Seq, m.P[0].InputMask)
+	}
+	if got := binary.LittleEndian.Uint16(m.Snapshot(0)[30:32]); got != 0b111 {
+		t.Fatalf("input receipt mask missing from snapshot: %016b", got)
+	}
+	m = fixture()
+	for _, seq := range []uint16{65535, 0, 1} {
+		binary.LittleEndian.PutUint16(packet, seq)
+		m.Input(0, packet)
+	}
+	if m.P[0].Seq != 1 || m.P[0].InputMask != 0b111 {
+		t.Fatalf("sequence wrap was not tracked: seq=%d mask=%016b", m.P[0].Seq, m.P[0].InputMask)
+	}
+}
+
 func TestMovementSpeedAt64Ticks(t *testing.T) {
 	m := fixture()
 	m.Ticks = 23 * tickRate

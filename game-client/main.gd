@@ -22,16 +22,18 @@ var status_time := 0.0
 var network_tick := 0
 var last_snapshot_time := 0.0
 var players: Array[Node3D] = []
-var targets: Array[Vector3] = []
-var target_angles: Array[float] = []
-var remote_velocities: Array[Vector3] = []
-var remote_turn_speeds: Array[float] = []
+var remote_frame_ticks := PackedInt32Array()
+var remote_frame_positions: Array[PackedVector3Array] = []
+var remote_frame_angles: Array[PackedFloat32Array] = []
+var remote_render_tick := -1.0
 var remote_initialized: Array[bool] = []
 var predicted_position := Vector3.ZERO
 var prediction_ready := false
 var prediction_positions: Array[Vector3] = []
 var prediction_sequences := PackedInt32Array()
 var player_hp_cache: Array[int] = []
+var player_team_cache := PackedByteArray()
+var player_mark_cache := PackedByteArray()
 var left_sleeves: Array[Node3D] = []
 var right_sleeves: Array[Node3D] = []
 var staves: Array[Node3D] = []
@@ -104,6 +106,13 @@ var spell_light_life := 0.0
 var sent_times := PackedFloat64Array()
 var last_ack := -1
 var ping_ms := -1
+var down_loss_samples: Array[Vector3i] = []
+var up_loss_samples: Array[Vector3i] = []
+var input_loss_cursor := -1
+var last_input_ack := -1
+var last_input_ack_time := 0
+var down_loss_percent := -1
+var up_loss_percent := -1
 var interact_until := 0.0
 
 func _ready() -> void:
@@ -117,6 +126,10 @@ func _ready() -> void:
 	cast_animation_skill.fill(-1)
 	cast_animation_time.resize(PLAYERS)
 	cast_event_codes.resize(PLAYERS)
+	player_team_cache.resize(PLAYERS)
+	player_team_cache.fill(255)
+	player_mark_cache.resize(PLAYERS)
+	player_mark_cache.fill(255)
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--server="):
 			server_url = arg.trim_prefix("--server=").trim_suffix("/")
@@ -675,10 +688,6 @@ func _build_world() -> void:
 		character.visible = false
 		add_child(character)
 		players.append(character)
-		targets.append(Vector3.ZERO)
-		target_angles.append(0.0)
-		remote_velocities.append(Vector3.ZERO)
-		remote_turn_speeds.append(0.0)
 		remote_initialized.append(false)
 		player_hp_cache.append(-1)
 	for i in 16:
@@ -879,10 +888,10 @@ func _build_ui() -> void:
 	vitals_panel.visible = false
 	stats_panel = PanelContainer.new()
 	stats_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	stats_panel.offset_left = -228
+	stats_panel.offset_left = -290
 	stats_panel.offset_right = -16
 	stats_panel.offset_top = 78
-	stats_panel.offset_bottom = 120
+	stats_panel.offset_bottom = 140
 	stats_panel.add_theme_stylebox_override("panel", _rune_style(Color("8faec6")))
 	layer.add_child(stats_panel)
 	stats_label = Label.new()
@@ -1040,7 +1049,10 @@ func _poll_status() -> void:
 		prediction_ready = false
 		prediction_sequences.fill(-1)
 		remote_initialized.fill(false)
+		_reset_remote_frames()
 		cast_event_codes.fill(0)
+		player_team_cache.fill(255)
+		player_mark_cache.fill(255)
 		camera_follow_slot = -1
 		menu_button.visible = false
 		result_message = ""
@@ -1051,6 +1063,7 @@ func _poll_status() -> void:
 		stats_panel.visible = true
 		ping_ms = -1
 		last_ack = -1
+		_reset_packet_loss()
 		crosshair.visible = true
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
@@ -1063,10 +1076,14 @@ func _renew_ticket() -> void:
 	if response.has("ticket"):
 		ticket = str(response["ticket"])
 		network_tick = 0
+		_reset_packet_loss()
 		prediction_ready = false
 		prediction_sequences.fill(-1)
 		remote_initialized.fill(false)
+		_reset_remote_frames()
 		cast_event_codes.fill(0)
+		player_team_cache.fill(255)
+		player_mark_cache.fill(255)
 		camera_follow_slot = -1
 		last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
 		if response.get("status","")=="waiting" or ticket != previous_ticket:
@@ -1263,13 +1280,7 @@ func _process(delta: float) -> void:
 		else:
 			local_player.position = local_player.position.lerp(predicted_position, 1.0 - exp(-24.0 * delta))
 		local_player.rotation.y = -yaw
-	var snapshot_age := clampf(float(Time.get_ticks_msec()) / 1000.0 - last_snapshot_time, 0.0, 0.05)
-	for i in PLAYERS:
-		if i != local_slot and players[i].visible:
-			var render_target := targets[i] + remote_velocities[i] * snapshot_age
-			players[i].position = players[i].position.lerp(render_target, 1.0 - exp(-16.0 * delta))
-			var render_angle := target_angles[i] + remote_turn_speeds[i] * snapshot_age
-			players[i].rotation.y = lerp_angle(players[i].rotation.y, render_angle, 1.0 - exp(-20.0 * delta))
+	_render_remote_players(delta)
 	for i in loot_nodes.size():
 		if loot_nodes[i].visible:
 			loot_nodes[i].rotation.y += delta * 1.4
@@ -1281,7 +1292,11 @@ func _process(delta: float) -> void:
 	hud_timer += delta
 	if hud_timer >= 0.1:
 		hud_timer = 0
-		stats_label.text = "FPS %d   ·   PING %s" % [Engine.get_frames_per_second(), "—" if ping_ms < 0 else "%d мс" % ping_ms]
+		var no_snapshots := Time.get_ticks_msec() - int(last_snapshot_time * 1000.0) > 500
+		var no_input_acks := last_input_ack_time > 0 and Time.get_ticks_msec() - last_input_ack_time > 500
+		var down_text := "100%" if no_snapshots else "—" if down_loss_percent < 0 else "%d%%" % down_loss_percent
+		var up_text := "100%" if no_input_acks else "—" if up_loss_percent < 0 else "%d%%" % up_loss_percent
+		stats_label.text = "FPS %d   ·   PING %s\nПОТЕРИ UDP  ↓ %s   ↑ %s" % [Engine.get_frames_per_second(), "—" if ping_ms < 0 else "%d мс" % ping_ms, down_text, up_text]
 		pickup_label.text = _pickup_hint()
 		pickup_panel.visible = not pickup_label.text.is_empty() and result_message.is_empty()
 		var a: String = "—" if current_spells[0] == 0 else SPELLS[current_spells[0] - 1]
@@ -1318,7 +1333,12 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		return
 	var previous_tick := network_tick
 	network_tick = tick
-	last_snapshot_time = float(Time.get_ticks_msec()) / 1000.0
+	var received_at := Time.get_ticks_msec()
+	last_snapshot_time = float(received_at) / 1000.0
+	if previous_tick > 0:
+		var missing_snapshots := maxi(0, int((tick - previous_tick) / 2.0) - 1)
+		_record_loss_sample(down_loss_samples, received_at, missing_snapshots, missing_snapshots + 1)
+		down_loss_percent = _loss_percent(down_loss_samples, received_at)
 	var ack := reader.get_u16()
 	if ack != last_ack and sent_times[ack] > 0.0:
 		var sample := (float(Time.get_ticks_usec()) / 1000000.0 - sent_times[ack]) * 1000.0
@@ -1345,7 +1365,12 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 	current_cool[0] = float(reader.get_u16()) / 10.0
 	current_cool[1] = float(reader.get_u16()) / 10.0
 	reader.get_u16()
-	reader.get_u16()
+	var input_mask := reader.get_u16()
+	_record_input_loss(ack, input_mask, received_at)
+	var frame_positions := PackedVector3Array()
+	frame_positions.resize(PLAYERS)
+	var frame_angles := PackedFloat32Array()
+	frame_angles.resize(PLAYERS)
 	for i in PLAYERS:
 		var x := float(reader.get_16()) / 10.0
 		var z := float(reader.get_16()) / 10.0
@@ -1357,6 +1382,8 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var marked := reader.get_u8()
 		var cast_or_down := reader.get_u8()
 		var target := Vector3(x, 0, z)
+		frame_positions[i] = target
+		frame_angles[i] = -angle
 		if player_hp_cache[i] >= 0 and hp < player_hp_cache[i] and state != 2:
 			_spawn_hit_fx(target)
 		player_hp_cache[i] = hp
@@ -1370,15 +1397,6 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 			crosshair.visible = state == 0
 		else:
 			var was_initialized := remote_initialized[i]
-			var snapshot_gap := float(tick - previous_tick) / TICK_RATE if previous_tick > 0 and tick - previous_tick <= 8 else 0.0
-			if remote_initialized[i] and snapshot_gap > 0.0 and targets[i].distance_to(target) < 8.0:
-				remote_velocities[i] = ((target - targets[i]) / snapshot_gap).limit_length(12.0)
-				remote_turn_speeds[i] = clampf(wrapf(-angle - target_angles[i], -PI, PI) / snapshot_gap, -12.0, 12.0)
-			else:
-				remote_velocities[i] = Vector3.ZERO
-				remote_turn_speeds[i] = 0.0
-			targets[i] = target
-			target_angles[i] = -angle
 			if not remote_initialized[i] or players[i].position.distance_to(target) > 8.0:
 				players[i].position = target
 				players[i].rotation.y = -angle
@@ -1389,9 +1407,21 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 				cast_event_codes[i] = cast_or_down
 			if i == (local_slot ^ 1):
 				mate_hp = hp
-		var body := players[i].get_child(0) as MeshInstance3D
-		var material := body.mesh.material as StandardMaterial3D
-		material.albedo_color = Color("f24c61") if marked == 1 else Color.from_hsv(float(team) / 8.0, 0.55, 0.85)
+		if player_team_cache[i] != team or player_mark_cache[i] != marked:
+			var body := players[i].get_child(0) as MeshInstance3D
+			var material := body.mesh.material as StandardMaterial3D
+			material.albedo_color = Color("f24c61") if marked == 1 else Color.from_hsv(float(team) / 8.0, 0.55, 0.85)
+			player_team_cache[i] = team
+			player_mark_cache[i] = marked
+	remote_frame_ticks.append(tick)
+	remote_frame_positions.append(frame_positions)
+	remote_frame_angles.append(frame_angles)
+	if remote_render_tick < 0.0:
+		remote_render_tick = float(tick) - 6.0
+	while remote_frame_ticks.size() > 8:
+		remote_frame_ticks.remove_at(0)
+		remote_frame_positions.pop_front()
+		remote_frame_angles.pop_front()
 	for i in loot_nodes.size():
 		loot_nodes[i].visible = i < loot_count
 		if i >= loot_count:
@@ -1400,12 +1430,14 @@ func _read_snapshot(packet: PackedByteArray) -> void:
 		var z := float(reader.get_16()) / 10.0
 		var kind := reader.get_u8()
 		var value := reader.get_u8()
+		var appearance_changed := loot_kinds[i] != kind or loot_values[i] != value
 		loot_kinds[i] = kind
 		loot_values[i] = value
 		loot_nodes[i].position = Vector3(x, 0, z)
-		var cube := loot_nodes[i].get_child(0) as MeshInstance3D
-		var cube_material := cube.mesh.material as StandardMaterial3D
-		cube_material.albedo_color = SCHOOL_COLORS[int(value / 2)] if kind == 0 else SCHOOL_COLORS[value] if kind == 1 else Color("aab4b8") if kind == 2 else Color("d17878") if kind == 3 else Color("82a6bf")
+		if appearance_changed:
+			var cube := loot_nodes[i].get_child(0) as MeshInstance3D
+			var cube_material := cube.mesh.material as StandardMaterial3D
+			cube_material.albedo_color = SCHOOL_COLORS[int(value / 2)] if kind == 0 else SCHOOL_COLORS[value] if kind == 1 else Color("aab4b8") if kind == 2 else Color("d17878") if kind == 3 else Color("82a6bf")
 	for i in wall_nodes.size():
 		wall_nodes[i].visible = i < wall_count
 		if i >= wall_count:
@@ -1443,14 +1475,16 @@ func _reconcile_local_position(server_position: Vector3, ack: int) -> void:
 	if prediction_sequences[ack % 256] != ack:
 		return
 	var correction := server_position - prediction_positions[ack % 256]
-	if correction.length() < 0.5:
+	var error := correction.length()
+	if error <= 0.35:
 		return
-	predicted_position += correction
+	var applied := correction * (minf(error - 0.35, 0.18) / error)
+	predicted_position += applied
 	var pending := (sequence - ack + 65536) % 65536
 	for offset in range(1, mini(pending, 255) + 1):
 		var newer := (ack + offset) % 65536
 		if prediction_sequences[newer % 256] == newer:
-			prediction_positions[newer % 256] += correction
+			prediction_positions[newer % 256] += applied
 
 func _camera_center(subject_position: Vector3, subject_slot: int, delta: float) -> Vector3:
 	if camera_follow_slot != subject_slot:
@@ -1459,3 +1493,82 @@ func _camera_center(subject_position: Vector3, subject_slot: int, delta: float) 
 	else:
 		camera_follow_position = camera_follow_position.lerp(subject_position, 1.0 - exp(-12.0 * delta))
 	return camera_follow_position
+
+func _reset_remote_frames() -> void:
+	remote_frame_ticks.clear()
+	remote_frame_positions.clear()
+	remote_frame_angles.clear()
+	remote_render_tick = -1.0
+
+func _render_remote_players(delta: float) -> void:
+	var frame_count := remote_frame_ticks.size()
+	if frame_count < 2:
+		return
+	remote_render_tick = minf(remote_render_tick + delta * TICK_RATE, float(remote_frame_ticks[frame_count - 1]))
+	var right := 1
+	while right < frame_count - 1 and float(remote_frame_ticks[right]) < remote_render_tick:
+		right += 1
+	var left := right - 1
+	var span := float(remote_frame_ticks[right] - remote_frame_ticks[left])
+	var blend := clampf((remote_render_tick - float(remote_frame_ticks[left])) / span, 0.0, 1.0)
+	for slot in PLAYERS:
+		if slot == local_slot or not players[slot].visible:
+			continue
+		var from := remote_frame_positions[left][slot]
+		var to := remote_frame_positions[right][slot]
+		if from.distance_to(to) > 8.0:
+			players[slot].position = from if blend < 0.5 else to
+		else:
+			players[slot].position = from.lerp(to, blend)
+		players[slot].rotation.y = lerp_angle(remote_frame_angles[left][slot], remote_frame_angles[right][slot], blend)
+
+func _reset_packet_loss() -> void:
+	down_loss_samples.clear()
+	up_loss_samples.clear()
+	input_loss_cursor = -1
+	last_input_ack = -1
+	last_input_ack_time = 0
+	down_loss_percent = -1
+	up_loss_percent = -1
+
+func _record_loss_sample(samples: Array[Vector3i], received_at: int, missing: int, total: int) -> void:
+	samples.append(Vector3i(received_at, missing, total))
+	while not samples.is_empty() and received_at - samples[0].x > 5000:
+		samples.pop_front()
+
+func _loss_percent(samples: Array[Vector3i], received_at: int) -> int:
+	var missing := 0
+	var total := 0
+	for sample in samples:
+		if received_at - sample.x <= 5000:
+			missing += sample.y
+			total += sample.z
+	return -1 if total == 0 else roundi(100.0 * float(missing) / float(total))
+
+func _record_input_loss(ack: int, mask: int, received_at: int) -> void:
+	if mask == 0:
+		return
+	if ack != last_input_ack:
+		last_input_ack = ack
+		last_input_ack_time = received_at
+	var mature := (ack - 4 + 65536) % 65536
+	if input_loss_cursor < 0:
+		if ack < 5:
+			return
+		input_loss_cursor = mature
+		return
+	var count := (mature - input_loss_cursor + 65536) % 65536
+	if count == 0:
+		return
+	if count > 12:
+		input_loss_cursor = mature
+		return
+	var missing := 0
+	for offset in range(1, count + 1):
+		var sequence_number := (input_loss_cursor + offset) % 65536
+		var lag := (ack - sequence_number + 65536) % 65536
+		if lag >= 16 or mask & (1 << lag) == 0:
+			missing += 1
+	_record_loss_sample(up_loss_samples, received_at, missing, count)
+	up_loss_percent = _loss_percent(up_loss_samples, received_at)
+	input_loss_cursor = mature

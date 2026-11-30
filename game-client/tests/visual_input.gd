@@ -102,8 +102,8 @@ func _run() -> void:
 		quit(1)
 		return
 	game._reconcile_local_position(Vector3(2.1, 0, 0), 1)
-	if not game.predicted_position.is_equal_approx(Vector3(2.6, 0, 0)) or not game.prediction_positions[2].is_equal_approx(Vector3(2.6, 0, 0)):
-		push_error("server correction was not applied to pending prediction")
+	if not game.predicted_position.is_equal_approx(Vector3(2.18, 0, 0)) or not game.prediction_positions[2].is_equal_approx(Vector3(2.18, 0, 0)):
+		push_error("server correction was not smoothly applied to pending prediction")
 		quit(1)
 		return
 	game.camera_follow_slot = -1
